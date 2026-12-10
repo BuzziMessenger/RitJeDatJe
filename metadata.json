@@ -1,0 +1,6 @@
+{
+  "name": "NordicCab — Scandinavië Chauffeurs-Assistent",
+  "description": "Mobiele chauffeurs-app voor ritten naar Scandinavië met live navigatie, verkeersinformatie, vrachtwagenparkeerplaatsen, veerbootboekingen, onderweg-muziek en offline modus.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
