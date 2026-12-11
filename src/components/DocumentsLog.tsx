@@ -2,9 +2,13 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   Calendar,
   Camera,
+  Check,
+  Copy,
   Download,
   FileText,
   ImagePlus,
+  Mail,
+  Share2,
   Trash2,
   X,
   ZoomIn,
@@ -56,6 +60,8 @@ export const DocumentsLog: React.FC<DocumentsLogProps> = ({ activeCountry }) => 
   const [note, setNote] = useState<string>('');
   const [isSaving, setIsSaving] = useState<boolean>(false);
   const [previewDoc, setPreviewDoc] = useState<DailyPhotoDocument | null>(null);
+  const [bundleNotice, setBundleNotice] = useState<string | null>(null);
+  const [copiedSummary, setCopiedSummary] = useState<boolean>(false);
 
   useEffect(() => {
     setCountry(activeCountry);
@@ -127,6 +133,140 @@ export const DocumentsLog: React.FC<DocumentsLogProps> = ({ activeCountry }) => 
     setDocs((prev) => prev.filter((d) => d.id !== id));
     if (previewDoc?.id === id) setPreviewDoc(null);
   };
+
+  const daySummaryText = useMemo(() => {
+    if (docsForSelectedDate.length === 0) return '';
+    const lines = [
+      `NordicCab Ritdocumenten & CMR Dagbundel — ${selectedDate}`,
+      `Aantal documenten: ${docsForSelectedDate.length}`,
+      '',
+      ...docsForSelectedDate.map(
+        (d, idx) =>
+          `${idx + 1}. [${d.time}] ${d.category} (${d.country}) — ${d.title}${
+            d.cmrNumber ? ` · Ref: ${d.cmrNumber}` : ''
+          }${d.note ? ` · Notitie: ${d.note}` : ''}`
+      ),
+    ];
+    return lines.join('\n');
+  }, [docsForSelectedDate, selectedDate]);
+
+  const handleDownloadDayBundle = () => {
+    if (docsForSelectedDate.length === 0) return;
+    const esc = (s: string) =>
+      s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+
+    const html = `<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8" />
+<title>CMR Dagbundel ${esc(selectedDate)}</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; margin: 24px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  p.meta { color: #475569; font-size: 13px; margin: 0 0 20px; }
+  .card { border: 1px solid #cbd5e1; border-radius: 10px; padding: 14px; margin-bottom: 18px; page-break-inside: avoid; }
+  .title { font-weight: 700; font-size: 15px; }
+  .sub { font-family: monospace; font-size: 12px; color: #475569; margin: 4px 0 10px; }
+  img { max-width: 100%; max-height: 560px; border-radius: 6px; border: 1px solid #e2e8f0; }
+  @media print { .no-print { display: none; } }
+</style>
+</head>
+<body>
+  <div class="no-print" style="margin-bottom:16px;">
+    <button onclick="window.print()" style="padding:8px 14px;background:#f59e0b;border:none;border-radius:6px;font-weight:700;cursor:pointer;">Afdrukken / Opslaan als PDF</button>
+  </div>
+  <h1>CMR & Ritfoto Dagbundel (${esc(selectedDate)})</h1>
+  <p class="meta">Totaal documenten: ${docsForSelectedDate.length}</p>
+  ${docsForSelectedDate
+    .map(
+      (d) => `<div class="card">
+    <div class="title">${esc(d.title)}</div>
+    <div class="sub">${esc(d.category)} · ${esc(d.country)} · ${esc(d.time)}${
+        d.cmrNumber ? ` · Ref: ${esc(d.cmrNumber)}` : ''
+      }</div>
+    ${d.note ? `<p style="font-size:13px;margin:0 0 10px;">Notitie: ${esc(d.note)}</p>` : ''}
+    <img src="${d.imageDataUrl}" alt="${esc(d.title)}" />
+  </div>`
+    )
+    .join('\n')}
+</body>
+</html>`;
+
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `CMR-Dagbundel-${selectedDate}.html`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    setBundleNotice(
+      `Dagbundel (${docsForSelectedDate.length} foto's) gedownload als CMR-Dagbundel-${selectedDate}.html.`
+    );
+  };
+
+  const handleShareDayBundle = async () => {
+    if (docsForSelectedDate.length === 0) return;
+    if (!('share' in navigator)) {
+      handleDownloadDayBundle();
+      return;
+    }
+
+    try {
+      const files: File[] = await Promise.all(
+        docsForSelectedDate.slice(0, 10).map(async (d, idx) => {
+          const res = await fetch(d.imageDataUrl);
+          const blob = await res.blob();
+          return new File(
+            [blob],
+            `${d.date}-${d.cmrNumber || `doc-${idx + 1}`}.jpg`,
+            { type: blob.type || 'image/jpeg' }
+          );
+        })
+      );
+
+      if (navigator.canShare && navigator.canShare({ files })) {
+        await navigator.share({
+          title: `CMR Dagbundel ${selectedDate}`,
+          text: daySummaryText,
+          files,
+        });
+        setBundleNotice('Dagbundel gedeeld met geselecteerde app.');
+        return;
+      }
+
+      await navigator.share({
+        title: `CMR Dagbundel ${selectedDate}`,
+        text: daySummaryText,
+      });
+      setBundleNotice('Dagoverzicht gedeeld.');
+    } catch {
+      // User cancelled or share unsupported; fall back silently or offer download
+      handleDownloadDayBundle();
+    }
+  };
+
+  const handleCopySummary = async () => {
+    if (!daySummaryText) return;
+    try {
+      await navigator.clipboard.writeText(daySummaryText);
+      setCopiedSummary(true);
+      setTimeout(() => setCopiedSummary(false), 2000);
+    } catch {
+      setBundleNotice('Kopiëren niet toegestaan in deze browser; gebruik Download dagbundel.');
+    }
+  };
+
+  const planningMailtoHref = `mailto:?subject=${encodeURIComponent(
+    `CMR & Ritdocumenten ${selectedDate} (${docsForSelectedDate.length} stuks)`
+  )}&body=${encodeURIComponent(
+    `${daySummaryText}\n\nTip: Voeg de gedownloade CMR-Dagbundel-${selectedDate}.html of losse foto's als bijlage toe.`
+  )}`;
 
   const today = getTodayIso();
   const yesterday = getYesterdayIso();
@@ -327,11 +467,73 @@ export const DocumentsLog: React.FC<DocumentsLogProps> = ({ activeCountry }) => 
 
         {/* Daily Documents & Photos Grid */}
         <div className="lg:col-span-7 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
             <h2 className="text-base font-bold text-slate-900 dark:text-white">
               Foto’s & Vrachtbrieven op {selectedDate} ({docsForSelectedDate.length})
             </h2>
+
+            {docsForSelectedDate.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleShareDayBundle()}
+                  className="min-h-[36px] px-3 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Share2 className="w-3.5 h-3.5" />
+                  <span>Deel foto’s</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDownloadDayBundle}
+                  className="min-h-[36px] px-3 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-xs font-semibold flex items-center gap-1.5 border border-slate-700 cursor-pointer hover:opacity-90"
+                >
+                  <Download className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Dagbundel (Print/HTML)</span>
+                </button>
+
+                <a
+                  href={planningMailtoHref}
+                  className="min-h-[36px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1.5"
+                >
+                  <Mail className="w-3.5 h-3.5 text-amber-500" />
+                  <span>Mail planning</span>
+                </a>
+
+                <button
+                  type="button"
+                  onClick={() => void handleCopySummary()}
+                  className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                >
+                  {copiedSummary ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-500" />
+                      <span>Gekopieerd</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      <span>Kopieer log</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
           </div>
+
+          {bundleNotice && (
+            <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200 flex items-center justify-between gap-2">
+              <span>{bundleNotice}</span>
+              <button
+                type="button"
+                onClick={() => setBundleNotice(null)}
+                className="text-emerald-700 dark:text-emerald-300 cursor-pointer"
+                aria-label="Sluit melding"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {docsForSelectedDate.length === 0 ? (
             <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded-xl px-4">

@@ -1,4 +1,4 @@
-export type AppTab = 'route' | 'parking' | 'ferry' | 'translator' | 'documents' | 'cab';
+export type AppTab = 'cab' | 'route' | 'radio' | 'documents' | 'parking' | 'intl';
 
 export type DriverCountry =
   | 'Nederland'
@@ -29,6 +29,7 @@ export interface LatLngPoint {
 
 export interface RoutePreset {
   id: string;
+  scope?: 'nationaal' | 'internationaal';
   label: string;
   origin: string;
   destination: string;
@@ -67,6 +68,7 @@ export interface CachedRouteSummary {
   adrModeLabel?: string;
   adrBypassNotes?: string[];
   updatedAt: string;
+  path?: LatLngPoint[];
   steps: RouteStepItem[];
 }
 
@@ -185,8 +187,36 @@ export interface TachographState {
   status: 'driving' | 'break' | 'resting' | 'idle';
   continuousDriveSeconds: number;
   dailyDriveSeconds: number;
+  weeklyDriveSeconds?: number;
+  biweeklyDriveSeconds?: number;
+  extendedDaysUsedThisWeek?: number;
+  reducedRestsUsedThisWeek?: number;
+  dailyDriveLimitHours?: 9 | 10;
   breakSeconds: number;
+  restSeconds?: number;
+  restTargetHours?: 9 | 11;
+  autoStartOnMotion?: boolean;
   lastTickAt: number;
+}
+
+export interface CustomerDockEntry {
+  id: string;
+  name: string;
+  country: string;
+  address: string;
+  coords?: LatLngPoint;
+  gateCode: string;
+  dockInfo: string;
+  openingHours: string;
+  note: string;
+  totalWaitMinutes: number;
+  waitLogCount: number;
+  lastVisitedAt?: string;
+}
+
+export interface ActiveDockTimer {
+  customerId: string;
+  startedAt: number;
 }
 
 export interface ChecklistItem {

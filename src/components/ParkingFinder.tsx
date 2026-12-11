@@ -78,31 +78,41 @@ function haversineKm(a: LatLngPoint, b: LatLngPoint): number {
   return R * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h));
 }
 
+const HAS_MAPS_KEY = Boolean(
+  (import.meta.env.VITE_GOOGLE_MAPS_API_KEY as string | undefined)?.trim()
+);
+
 function getLocalizedSearchTerms(center: LatLngPoint, cat: StopCategory): string {
   if (cat === 'food') {
     if (center.lat > 55.2 && center.lng > 11.5) return 'truck stop restaurant rastplats';
     if (center.lat > 54.7 && center.lat <= 56.0 && center.lng < 12.6)
       return 'rasteplads cafeteria motorvej';
-    return 'Autohof Rasthof Truck Stop Restaurant';
+    return 'truck stop restaurant autohof rasthof';
   }
   if (cat === 'shower') {
-    return 'Autohof Rasthof Truck Stop Shower Hotel';
+    return 'truck stop autohof rasthof shower';
   }
   if (cat === 'fuel') {
-    return 'Truck Diesel AdBlue Tankstelle Station';
+    return 'truck diesel adblue station tankstelle';
   }
-  // Parking
-  if (center.lat < 52.3 && center.lng < 6.8) {
-    return 'vrachtwagen parkeerplaats truckparking truck stop';
+  // Worldwide parking search terms by broad region
+  if (center.lat >= 50.6 && center.lat <= 53.7 && center.lng >= 3.2 && center.lng <= 7.3) {
+    return 'vrachtwagen parkeerplaats truckparking verzorgingsplaats';
   }
-  if (center.lat >= 54.8 && center.lng < 12.6 && center.lat < 57.9) {
+  if (center.lat >= 54.8 && center.lng >= 8.0 && center.lng < 12.8 && center.lat < 57.9) {
     return 'lastbil rasteplads parkering';
   }
-  if (center.lat >= 55.2 && center.lng >= 11.0) {
+  if (center.lat >= 55.2 && center.lng >= 11.0 && center.lat <= 71.0 && center.lng <= 32.0) {
     return 'lastbilsparkering rastplats truckstop';
   }
-  return 'Autohof LKW Parkplatz Raststätte truck parking';
+  if (center.lat >= 47.0 && center.lat <= 55.1 && center.lng >= 5.8 && center.lng <= 15.2) {
+    return 'Autohof LKW Parkplatz Raststätte';
+  }
+  return 'truck parking truck stop rest area';
 }
+
+const DISALLOWED_PARKING_POI_REGEX =
+  /pedicure|manicure|kapsalon|kapper|praktijk|tandarts|huisarts|fysio|schoonheid|nagel|massage|makelaar|bakkerij|slagerij|bloemist|apotheek|museum|kerk|basisschool|kinderopvang/i;
 
 function classifyPlaceSizeAndCrowding(
   name: string,
@@ -115,9 +125,9 @@ function classifyPlaceSizeAndCrowding(
   sizeLabel: string;
   estimatedSpaces?: number;
 } {
-  // Check if near one of our known offline corridor truckstops (within 4 km)
+  // Check if at the same facility as a known offline corridor truckstop (within 450m)
   let nearestOffline: OfflineCorridorStop | null = null;
-  let nearestDist = 4.0;
+  let nearestDist = 0.45;
   for (const stop of OFFLINE_TRUCK_PARKING_STOPS) {
     const d = haversineKm(location, { lat: stop.lat, lng: stop.lng });
     if (d < nearestDist) {
@@ -273,31 +283,71 @@ function MapCameraSync({
   targetCenter,
   panTrigger,
   onUserPanCenter,
+  onViewportIdle,
 }: {
   targetCenter: LatLngPoint;
   panTrigger: number;
-  onUserPanCenter: (coords: LatLngPoint) => void;
+  onUserPanCenter: (coords: LatLngPoint, radiusKm: number) => void;
+  onViewportIdle: (coords: LatLngPoint, radiusKm: number) => void;
 }) {
   const map = useMap();
+  const skipNextIdleRef = useRef(false);
+
+  const computeViewportRadiusKm = useCallback((m: google.maps.Map): number => {
+    const z = m.getZoom() ?? 8;
+    if (z <= 5) return 130;
+    if (z <= 6) return 115;
+    if (z <= 7) return 90;
+    if (z <= 8) return 65;
+    if (z <= 9) return 45;
+    if (z <= 10) return 30;
+    return 20;
+  }, []);
 
   useEffect(() => {
     if (!map || panTrigger === 0) return;
+    skipNextIdleRef.current = true;
     map.panTo(targetCenter);
-    if ((map.getZoom() ?? 9) < 8) {
-      map.setZoom(9);
+    if ((map.getZoom() ?? 8) < 8) {
+      map.setZoom(8);
     }
   }, [map, targetCenter, panTrigger]);
 
   useEffect(() => {
     if (!map) return;
-    const listener = map.addListener('dragend', () => {
+    let idleTimer: number | undefined;
+
+    const dragListener = map.addListener('dragend', () => {
       const c = map.getCenter();
       if (c) {
-        onUserPanCenter({ lat: c.lat(), lng: c.lng() });
+        onUserPanCenter(
+          { lat: c.lat(), lng: c.lng() },
+          computeViewportRadiusKm(map)
+        );
       }
     });
-    return () => listener.remove();
-  }, [map, onUserPanCenter]);
+
+    const idleListener = map.addListener('idle', () => {
+      if (skipNextIdleRef.current) {
+        skipNextIdleRef.current = false;
+        return;
+      }
+      const c = map.getCenter();
+      if (!c) return;
+      const centerCoords = { lat: c.lat(), lng: c.lng() };
+      const radiusKm = computeViewportRadiusKm(map);
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(() => {
+        onViewportIdle(centerCoords, radiusKm);
+      }, 650);
+    });
+
+    return () => {
+      dragListener.remove();
+      idleListener.remove();
+      window.clearTimeout(idleTimer);
+    };
+  }, [map, onUserPanCenter, onViewportIdle, computeViewportRadiusKm]);
 
   return null;
 }
@@ -420,6 +470,65 @@ function offlineToDiscovered(
   };
 }
 
+interface OsmParkingApiItem {
+  id: string;
+  name: string;
+  address: string;
+  lat: number;
+  lng: number;
+  hgvSpaces?: number;
+  hasShower?: boolean;
+  hasFood?: boolean;
+  hasFuel?: boolean;
+  hasSecurity?: boolean;
+  isServices?: boolean;
+}
+
+function enrichOsmPlace(
+  item: OsmParkingApiItem,
+  center: LatLngPoint,
+  cat: StopCategory
+): DiscoveredPlace {
+  const location = { lat: item.lat, lng: item.lng };
+  const distanceKm = Math.round(haversineKm(center, location));
+  const meta = classifyPlaceSizeAndCrowding(item.name, location);
+
+  let sizeTier = meta.sizeTier;
+  let sizeLabel = meta.sizeLabel;
+  if (typeof item.hgvSpaces === 'number') {
+    sizeTier = getParkingSizeTier(item.hgvSpaces);
+    sizeLabel = getParkingSizeLabel(item.hgvSpaces);
+  } else if (item.isServices) {
+    sizeTier = sizeTier === 'klein' ? 'middel' : sizeTier;
+    sizeLabel =
+      sizeTier === 'groot' ? 'Grote parking / Verzorgingsplaats' : 'Middelgrote verzorgingsplaats';
+  }
+
+  const featureTags = [
+    item.hasShower ? 'Douche' : '',
+    item.hasFood ? 'Eten' : '',
+    item.hasFuel ? 'Diesel' : '',
+    item.hasSecurity ? 'Verlicht/beveiligd' : '',
+  ].filter(Boolean);
+
+  return {
+    id: item.id,
+    name: item.name,
+    address:
+      featureTags.length > 0
+        ? `${item.address} · ${featureTags.join(' · ')}`
+        : item.address,
+    location,
+    distanceKm,
+    category: cat,
+    crowding: meta.crowding,
+    crowdingNote: meta.crowdingNote,
+    sizeTier,
+    sizeLabel,
+    estimatedSpaces: item.hgvSpaces,
+  };
+}
+
 export const ParkingFinder: React.FC<ParkingFinderProps> = ({
   isDark,
   savedStops,
@@ -429,20 +538,40 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
   const isOnline = useOnlineStatus();
   const placesLib = useMapsLibrary('places');
 
-  const [selectedCorridorId, setSelectedCorridorId] = useState<string>(
-    PARKING_CORRIDORS[0].id
-  );
-  const [category, setCategory] = useState<StopCategory>('parking');
-  const [searchCenter, setSearchCenter] = useState<LatLngPoint>(
-    PARKING_CORRIDORS[0].center
-  );
-  const [mapCameraTarget, setMapCameraTarget] = useState<LatLngPoint>(
-    PARKING_CORRIDORS[0].center
-  );
-  const [searchHint, setSearchHint] = useState<string>(PARKING_CORRIDORS[0].queryHint);
+  const initialCenter = useMemo<LatLngPoint>(() => {
+    try {
+      const saved = localStorage.getItem('nordiccab_last_parking_center');
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<LatLngPoint>;
+        if (typeof parsed.lat === 'number' && typeof parsed.lng === 'number') {
+          return { lat: parsed.lat, lng: parsed.lng };
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return PARKING_CORRIDORS[0].center; // Noord-NL (Groningen / Zuidbroek) i.p.v. Venlo
+  }, []);
+
+  const [selectedCorridorId, setSelectedCorridorId] = useState<string>(() => {
+    return localStorage.getItem('nordiccab_parking_corridor') || PARKING_CORRIDORS[0].id;
+  });
+  const [category, setCategory] = useState<StopCategory>(() => {
+    const saved = localStorage.getItem('nordiccab_parking_cat');
+    return saved === 'parking' || saved === 'food' || saved === 'shower' || saved === 'fuel'
+      ? saved
+      : 'parking';
+  });
+  const [searchCenter, setSearchCenter] = useState<LatLngPoint>(initialCenter);
+  const [searchRadiusKm, setSearchRadiusKm] = useState<number>(60);
+  const [mapCameraTarget, setMapCameraTarget] = useState<LatLngPoint>(initialCenter);
+  const [searchHint, setSearchHint] = useState<string>('');
   const [customQuery, setCustomQuery] = useState<string>('');
   const [panTrigger, setPanTrigger] = useState<number>(0);
-  const [draggedMapCenter, setDraggedMapCenter] = useState<LatLngPoint | null>(null);
+  const [draggedArea, setDraggedArea] = useState<{
+    coords: LatLngPoint;
+    radiusKm: number;
+  } | null>(null);
 
   const [results, setResults] = useState<DiscoveredPlace[]>([]);
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
@@ -451,16 +580,41 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
   const [showTraffic, setShowTraffic] = useState(true);
   const [showSavedOnly, setShowSavedOnly] = useState(false);
   const [mapMode, setMapMode] = useState<'auto' | 'offline'>('auto');
-  const [trafficFilter, setTrafficFilter] = useState<'all' | CrowdingStatus>('all');
-  const [sizeFilter, setSizeFilter] = useState<'all' | ParkingSizeTier>('all');
+  const [trafficFilter, setTrafficFilter] = useState<'all' | CrowdingStatus>(() => {
+    const saved = localStorage.getItem('nordiccab_parking_traffic');
+    return saved === 'vrij' || saved === 'druk' || saved === 'file' ? saved : 'all';
+  });
+  const [sizeFilter, setSizeFilter] = useState<'all' | ParkingSizeTier>(() => {
+    const saved = localStorage.getItem('nordiccab_parking_size');
+    return saved === 'klein' || saved === 'middel' || saved === 'groot' ? saved : 'all';
+  });
   const [selectedOfflineStopId, setSelectedOfflineStopId] = useState<string | null>(
-    OFFLINE_TRUCK_PARKING_STOPS[2]?.id ?? null
+    OFFLINE_TRUCK_PARKING_STOPS.find((s) => s.id === 'stop-zuidbroek-a7')?.id ??
+      OFFLINE_TRUCK_PARKING_STOPS[0]?.id ??
+      null
   );
 
-  const useOfflineMap = !isOnline || mapMode === 'offline';
+  const useOfflineMap = !isOnline || mapMode === 'offline' || !HAS_MAPS_KEY;
 
   const lastQueryKeyRef = useRef<string | null>(null);
   const requestIdRef = useRef(0);
+  const userInteractedRef = useRef(false);
+
+  // Save last map center & filters for convenience across reloads
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        'nordiccab_last_parking_center',
+        JSON.stringify(searchCenter)
+      );
+      localStorage.setItem('nordiccab_parking_corridor', selectedCorridorId);
+      localStorage.setItem('nordiccab_parking_cat', category);
+      localStorage.setItem('nordiccab_parking_traffic', trafficFilter);
+      localStorage.setItem('nordiccab_parking_size', sizeFilter);
+    } catch {
+      // ignore
+    }
+  }, [searchCenter, selectedCorridorId, category, trafficFilter, sizeFilter]);
 
   const buildFallbackNearby = useCallback(
     (center: LatLngPoint, cat: StopCategory): DiscoveredPlace[] => {
@@ -468,21 +622,27 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
         offlineToDiscovered(stop, center, cat)
       )
         .sort((a, b) => a.distanceKm - b.distanceKm)
-        .slice(0, 10);
+        .slice(0, 14);
     },
     []
   );
 
   const runSearch = useCallback(
-    async (center: LatLngPoint, hint: string, cat: StopCategory, force = false) => {
-      if (!placesLib || !isOnline) {
+    async (
+      center: LatLngPoint,
+      hint: string,
+      cat: StopCategory,
+      force = false,
+      radiusKm = 60
+    ) => {
+      if (!isOnline) {
         const localFallback = buildFallbackNearby(center, cat);
         setResults(localFallback);
         setSelectedPlaceId(localFallback[0]?.id ?? null);
         return;
       }
 
-      const queryKey = `${center.lat.toFixed(3)},${center.lng.toFixed(3)}::${cat}::${hint}`;
+      const queryKey = `${center.lat.toFixed(2)},${center.lng.toFixed(2)}::${radiusKm}::${cat}::${hint}::${placesLib ? 'g' : 'nog'}`;
       if (!force && lastQueryKeyRef.current === queryKey) return;
       lastQueryKeyRef.current = queryKey;
 
@@ -491,105 +651,317 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
       setErrorMsg(null);
 
       try {
-        const localizedTerms = getLocalizedSearchTerms(center, cat);
-        const textQuery = hint.trim() ? `${localizedTerms} ${hint.trim()}` : localizedTerms;
+        // 1. Server Worldwide OpenStreetMap Nominatim bounding-box API (/api/truck-parking)
+        const nomPromise = fetch(
+          `/api/truck-parking?lat=${center.lat}&lng=${center.lng}&radiusKm=${radiusKm}&category=${cat}`
+        )
+          .then(async (r) => {
+            if (!r.ok) return [] as DiscoveredPlace[];
+            const data = (await r.json()) as { places?: OsmParkingApiItem[] };
+            return (data.places ?? []).map((p) => enrichOsmPlace(p, center, cat));
+          })
+          .catch(() => [] as DiscoveredPlace[]);
 
-        const { places } = await placesLib.Place.searchByText({
-          textQuery,
-          fields: [
+        // 2. Direct Browser-IP Overpass query (works from user's own device IP worldwide)
+        const browserOverpassPromise = (async (): Promise<DiscoveredPlace[]> => {
+          try {
+            const ovRadius = Math.min(50000, Math.round(radiusKm * 1000));
+            const ovFilter =
+              cat === 'fuel'
+                ? `nwr["amenity"="fuel"]["hgv"~"yes|designated"](around:${ovRadius},${center.lat},${center.lng});nwr["highway"="services"](around:${ovRadius},${center.lat},${center.lng});`
+                : cat === 'food' || cat === 'shower'
+                ? `nwr["highway"="services"](around:${ovRadius},${center.lat},${center.lng});nwr["amenity"="truck_stop"](around:${ovRadius},${center.lat},${center.lng});`
+                : `nwr["amenity"="parking"]["hgv"~"yes|designated|permissive"](around:${ovRadius},${center.lat},${center.lng});nwr["highway"~"services|rest_area"](around:${ovRadius},${center.lat},${center.lng});nwr["amenity"="truck_stop"](around:${ovRadius},${center.lat},${center.lng});`;
+            const q = `[out:json][timeout:7];(${ovFilter});out center tags 80;`;
+            const resp = await fetch('https://overpass-api.de/api/interpreter', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+              body: `data=${encodeURIComponent(q)}`,
+              signal: AbortSignal.timeout(6500),
+            });
+            if (!resp.ok) return [];
+            const data = (await resp.json()) as {
+              elements?: Array<{
+                type: string;
+                id: number;
+                lat?: number;
+                lon?: number;
+                center?: { lat: number; lon: number };
+                tags?: Record<string, string>;
+              }>;
+            };
+            if (!Array.isArray(data.elements)) return [];
+            return data.elements
+              .map((el) => {
+                const elLat = el.lat ?? el.center?.lat;
+                const elLng = el.lon ?? el.center?.lon;
+                if (typeof elLat !== 'number' || typeof elLng !== 'number') return null;
+                const tags = el.tags ?? {};
+                const hgvCap = parseInt(
+                  (tags['capacity:hgv'] ?? tags['hgv:capacity'] ?? '').replace(/[^\d]/g, ''),
+                  10
+                );
+                const isServices =
+                  tags.highway === 'services' || tags.amenity === 'truck_stop';
+                const name =
+                  tags.name ||
+                  tags.brand ||
+                  tags.operator ||
+                  (isServices ? 'Verzorgingsplaats / Autohof' : 'Vrachtwagenparking (LKW)');
+                const addr = [tags.ref, tags['addr:city'] || tags['addr:town']]
+                  .filter(Boolean)
+                  .join(' · ');
+                return enrichOsmPlace(
+                  {
+                    id: `ov-${el.type}-${el.id}`,
+                    name,
+                    address: addr || `${elLat.toFixed(4)}, ${elLng.toFixed(4)}`,
+                    lat: elLat,
+                    lng: elLng,
+                    hgvSpaces:
+                      Number.isFinite(hgvCap) && hgvCap > 0 && hgvCap < 4000
+                        ? hgvCap
+                        : undefined,
+                    hasShower: tags.shower === 'yes' || isServices,
+                    hasFood: tags.restaurant === 'yes' || isServices,
+                    hasFuel: tags.amenity === 'fuel' || isServices,
+                    hasSecurity:
+                      tags.fenced === 'yes' || tags.security === 'yes' || tags.lit === 'yes',
+                    isServices,
+                  },
+                  center,
+                  cat
+                );
+              })
+              .filter((x): x is DiscoveredPlace => x !== null);
+          } catch {
+            return [];
+          }
+        })();
+
+        // 3. Google Places (Nearby 'rest_stop' + focused Text Queries) when library is loaded
+        const googlePromise = (async (): Promise<DiscoveredPlace[]> => {
+          if (!placesLib) return [];
+          const fields = [
             'displayName',
             'location',
             'formattedAddress',
             'rating',
             'userRatingCount',
-            'businessStatus',
             'googleMapsURI',
-          ],
-          locationBias: {
-            center,
-            radius: 50000,
-          },
-          maxResultCount: 16,
-          language: 'nl',
-        });
+          ];
+          const nearbyRadius = Math.min(50000, Math.max(15000, Math.round(radiusKm * 1000)));
+          const localSingleTerm =
+            cat === 'fuel'
+              ? 'truck diesel'
+              : cat === 'food'
+              ? 'truck stop restaurant'
+              : cat === 'shower'
+              ? 'autohof'
+              : center.lat >= 50.6 && center.lat <= 53.7 && center.lng >= 3.2 && center.lng <= 7.3
+              ? 'verzorgingsplaats'
+              : center.lat >= 47.0 && center.lat <= 55.1 && center.lng >= 5.8 && center.lng <= 15.2
+              ? 'Autohof'
+              : 'rest area';
+
+          const calls: Array<Promise<google.maps.places.Place[]>> = [];
+
+          if (cat === 'parking' || cat === 'food' || cat === 'shower') {
+            calls.push(
+              placesLib.Place.searchNearby({
+                fields,
+                locationRestriction: { center, radius: nearbyRadius },
+                includedPrimaryTypes: ['rest_stop'],
+                maxResultCount: 20,
+                rankPreference: 'DISTANCE',
+                language: 'nl',
+                internalUsageAttributionIds: ['gmp_git_agentskills_v1'],
+              } as google.maps.places.SearchNearbyRequest)
+                .then((r) => r.places ?? [])
+                .catch((err) => {
+                  checkAndNotifyMapsQuotaError(err);
+                  return [];
+                })
+            );
+          }
+
+          const primaryQuery = hint.trim()
+            ? `${cat === 'parking' ? 'truck parking' : localSingleTerm} ${hint.trim()}`
+            : cat === 'parking'
+            ? 'truck parking'
+            : localSingleTerm;
+
+          calls.push(
+            placesLib.Place.searchByText({
+              textQuery: primaryQuery,
+              fields,
+              locationBias: { center, radius: nearbyRadius },
+              maxResultCount: 20,
+              language: 'nl',
+              internalUsageAttributionIds: ['gmp_git_agentskills_v1'],
+            } as google.maps.places.SearchByTextRequest)
+              .then((r) => r.places ?? [])
+              .catch((err) => {
+                checkAndNotifyMapsQuotaError(err);
+                return [];
+              })
+          );
+
+          if (cat === 'parking' && !hint.trim()) {
+            calls.push(
+              placesLib.Place.searchByText({
+                textQuery: localSingleTerm,
+                fields,
+                locationBias: { center, radius: nearbyRadius },
+                maxResultCount: 20,
+                language: 'nl',
+                internalUsageAttributionIds: ['gmp_git_agentskills_v1'],
+              } as google.maps.places.SearchByTextRequest)
+                .then((r) => r.places ?? [])
+                .catch(() => [])
+            );
+          }
+
+          const allGoogleBatches = await Promise.all(calls);
+          const seenG = new Set<string>();
+          const mappedGoogle: DiscoveredPlace[] = [];
+
+          for (const batch of allGoogleBatches) {
+            for (const p of batch) {
+              if (!p.location || seenG.has(p.id)) continue;
+              seenG.add(p.id);
+              const loc = { lat: p.location.lat(), lng: p.location.lng() };
+              const dist = Math.round(haversineKm(center, loc));
+              if (dist > Math.max(160, radiusKm * 1.5)) continue;
+              const name = p.displayName ?? 'Vrachtwagenstop';
+              const meta = classifyPlaceSizeAndCrowding(
+                name,
+                loc,
+                p.userRatingCount ?? undefined
+              );
+              mappedGoogle.push({
+                id: `g-${p.id}`,
+                name,
+                address: p.formattedAddress ?? '',
+                location: loc,
+                distanceKm: dist,
+                rating: p.rating ?? undefined,
+                userRatingCount: p.userRatingCount ?? undefined,
+                googleMapsURI: p.googleMapsURI ?? undefined,
+                category: cat,
+                ...meta,
+              });
+            }
+          }
+          return mappedGoogle;
+        })();
+
+        const [nomPlaces, ovPlaces, googlePlaces] = await Promise.all([
+          nomPromise,
+          browserOverpassPromise,
+          googlePromise,
+        ]);
 
         if (reqId !== requestIdRef.current) return;
 
-        const mapped: DiscoveredPlace[] = (places ?? [])
-          .filter((p) => Boolean(p.location))
-          .map((p) => {
-            const loc = {
-              lat: p.location!.lat(),
-              lng: p.location!.lng(),
-            };
-            const name = p.displayName ?? 'Vrachtwagenstop';
-            const dist = Math.round(haversineKm(center, loc));
-            const meta = classifyPlaceSizeAndCrowding(
-              name,
-              loc,
-              p.userRatingCount ?? undefined
-            );
-            return {
-              id: p.id,
-              name,
-              address: p.formattedAddress ?? '',
-              location: loc,
-              distanceKm: dist,
-              rating: p.rating ?? undefined,
-              userRatingCount: p.userRatingCount ?? undefined,
-              googleMapsURI: p.googleMapsURI ?? undefined,
-              category: cat,
-              ...meta,
-            };
-          })
-          // Keep results relevant to the selected region (within 180km) or fallback if empty
-          .filter((p) => p.distanceKm <= 180)
-          .sort((a, b) => a.distanceKm - b.distanceKm);
+        // Merge & deduplicate within ~200m (Google + Overpass + Nominatim), filtering out non-truck POIs
+        const merged: DiscoveredPlace[] = [];
+        for (const extra of [...googlePlaces, ...ovPlaces, ...nomPlaces]) {
+          if (DISALLOWED_PARKING_POI_REGEX.test(`${extra.name} ${extra.address}`)) continue;
+          const duplicate = merged.find(
+            (existing) => haversineKm(existing.location, extra.location) < 0.2
+          );
+          if (duplicate) {
+            if (!duplicate.estimatedSpaces && extra.estimatedSpaces) {
+              duplicate.estimatedSpaces = extra.estimatedSpaces;
+              duplicate.sizeTier = extra.sizeTier;
+              duplicate.sizeLabel = extra.sizeLabel;
+            }
+          } else {
+            merged.push(extra);
+          }
+        }
+
+        const sorted = merged
+          .sort((a, b) => a.distanceKm - b.distanceKm)
+          .slice(0, 80);
 
         const finalResults =
-          mapped.length > 0 ? mapped : buildFallbackNearby(center, cat);
+          sorted.length > 0 ? sorted : buildFallbackNearby(center, cat);
+
+        if (sorted.length === 0) {
+          setErrorMsg(
+            'Geen live resultaten in dit exacte gebied gevonden — dichtstbijzijnde bekende corridor-stops worden getoond.'
+          );
+        }
 
         setResults(finalResults);
-        setSelectedPlaceId(finalResults[0]?.id ?? null);
+        setSelectedPlaceId((prev) =>
+          prev && finalResults.some((r) => r.id === prev)
+            ? prev
+            : finalResults[0]?.id ?? null
+        );
         setIsSearching(false);
-      } catch (err) {
+      } catch {
         if (reqId !== requestIdRef.current) return;
-        checkAndNotifyMapsQuotaError(err);
         setIsSearching(false);
         const fallback = buildFallbackNearby(center, cat);
         setResults(fallback);
         setSelectedPlaceId(fallback[0]?.id ?? null);
         setErrorMsg(
-          'Live Google Places tijdelijk niet beschikbaar — dichtstbijzijnde corridor-parkings worden getoond.'
+          'Live parkeerservice tijdelijk onbereikbaar — offline corridor-parkings worden getoond.'
         );
       }
     },
     [placesLib, isOnline, buildFallbackNearby]
   );
 
-  // Run search whenever corridor target, hint, or category changes
+  // Silent auto-GPS on first visit when no saved center exists yet
   useEffect(() => {
-    void runSearch(searchCenter, searchHint, category);
-  }, [searchCenter, searchHint, category, runSearch]);
+    if (!navigator.geolocation) return;
+    if (localStorage.getItem('nordiccab_last_parking_center')) return;
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        if (userInteractedRef.current) return;
+        const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+        setSelectedCorridorId('gps');
+        setSearchHint('');
+        setSearchCenter(coords);
+        setMapCameraTarget(coords);
+        setPanTrigger((n) => n + 1);
+      },
+      () => {
+        // Ignore silent denial/timeout on mount; stays on Noord-NL or saved center
+      },
+      { enableHighAccuracy: false, timeout: 4500, maximumAge: 180000 }
+    );
+  }, []);
+
+  // Run search whenever target center, radius, hint, or category changes
+  useEffect(() => {
+    void runSearch(searchCenter, searchHint, category, false, searchRadiusKm);
+  }, [searchCenter, searchRadiusKm, searchHint, category, runSearch]);
 
   const handleUseMyGps = () => {
     if (!navigator.geolocation) return;
+    userInteractedRef.current = true;
     setIsSearching(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         const coords = { lat: pos.coords.latitude, lng: pos.coords.longitude };
         setSelectedCorridorId('gps');
-        setDraggedMapCenter(null);
+        setDraggedArea(null);
         setSearchHint('');
+        setSearchRadiusKm(55);
         setSearchCenter(coords);
         setMapCameraTarget(coords);
         setPanTrigger((n) => n + 1);
         setShowSavedOnly(false);
-        void runSearch(coords, '', category, true);
+        void runSearch(coords, '', category, true, 55);
       },
       () => {
         setIsSearching(false);
-        setErrorMsg('Kon GPS-locatie niet bepalen. Kies een traject of zoek een plaats.');
+        setErrorMsg('Kon GPS-locatie niet bepalen. Sleep de kaart of zoek een stad wereldwijd.');
       },
       { enableHighAccuracy: true, timeout: 8000 }
     );
@@ -598,9 +970,11 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
   const handleSelectCorridor = (id: string) => {
     const corridor = PARKING_CORRIDORS.find((c) => c.id === id);
     if (!corridor) return;
+    userInteractedRef.current = true;
     setSelectedCorridorId(corridor.id);
-    setDraggedMapCenter(null);
+    setDraggedArea(null);
     setSearchHint(corridor.queryHint);
+    setSearchRadiusKm(65);
     setSearchCenter(corridor.center);
     setMapCameraTarget(corridor.center);
     setPanTrigger((n) => n + 1);
@@ -622,36 +996,61 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
     const q = customQuery.trim();
     if (!q) return;
 
+    userInteractedRef.current = true;
     setShowSavedOnly(false);
     setSelectedCorridorId('custom');
-    setDraggedMapCenter(null);
+    setDraggedArea(null);
+    setIsSearching(true);
 
-    // If Geocoding/Places is available, first locate the place so the map moves there!
+    // 1. Try Nominatim worldwide geocoding first (fast & unrestricted globally)
+    if (isOnline) {
+      try {
+        const geoRes = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`);
+        if (geoRes.ok) {
+          const geo = (await geoRes.json()) as { lat: number; lng: number };
+          if (Number.isFinite(geo.lat) && Number.isFinite(geo.lng)) {
+            const coords = { lat: geo.lat, lng: geo.lng };
+            setSearchHint('');
+            setSearchRadiusKm(60);
+            setSearchCenter(coords);
+            setMapCameraTarget(coords);
+            setPanTrigger((n) => n + 1);
+            void runSearch(coords, '', category, true, 60);
+            return;
+          }
+        }
+      } catch {
+        // try Google Places next
+      }
+    }
+
+    // 2. Try Google Places location lookup
     if (placesLib && isOnline) {
-      setIsSearching(true);
       try {
         const { places } = await placesLib.Place.searchByText({
           textQuery: q,
           fields: ['location', 'displayName'],
           maxResultCount: 1,
           language: 'nl',
-        });
+          internalUsageAttributionIds: ['gmp_git_agentskills_v1'],
+        } as google.maps.places.SearchByTextRequest);
         const firstLoc = places?.[0]?.location;
         if (firstLoc) {
           const coords = { lat: firstLoc.lat(), lng: firstLoc.lng() };
-          setSearchHint(q);
+          setSearchHint('');
+          setSearchRadiusKm(60);
           setSearchCenter(coords);
           setMapCameraTarget(coords);
           setPanTrigger((n) => n + 1);
-          void runSearch(coords, q, category, true);
+          void runSearch(coords, '', category, true, 60);
           return;
         }
       } catch {
-        // fall through to direct search
+        // fall through to offline match
       }
     }
 
-    // Fallback: match closest offline corridor stop by name/highway
+    // 3. Fallback: match closest offline corridor stop by name/highway
     const lowerQ = q.toLowerCase();
     const matchedStop = OFFLINE_TRUCK_PARKING_STOPS.find(
       (s) =>
@@ -661,26 +1060,46 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
     );
     if (matchedStop) {
       const coords = { lat: matchedStop.lat, lng: matchedStop.lng };
-      setSearchHint(q);
+      setSearchHint('');
       setSearchCenter(coords);
       setMapCameraTarget(coords);
       setSelectedOfflineStopId(matchedStop.id);
       setPanTrigger((n) => n + 1);
-      void runSearch(coords, q, category, true);
+      void runSearch(coords, '', category, true, 60);
     } else {
       setSearchHint(q);
-      void runSearch(searchCenter, q, category, true);
+      void runSearch(searchCenter, q, category, true, 60);
     }
   };
 
+  const handleViewportIdle = useCallback(
+    (coords: LatLngPoint, radiusKm: number) => {
+      if (showSavedOnly) return;
+      userInteractedRef.current = true;
+      setDraggedArea(null);
+      setSelectedCorridorId('map-area');
+      setSearchHint('');
+      setSearchRadiusKm(radiusKm);
+      setSearchCenter(coords);
+    },
+    [showSavedOnly]
+  );
+
+  const handleUserPan = useCallback((coords: LatLngPoint, radiusKm: number) => {
+    setDraggedArea({ coords, radiusKm });
+  }, []);
+
   const handleSearchDraggedArea = () => {
-    if (!draggedMapCenter) return;
+    if (!draggedArea) return;
+    userInteractedRef.current = true;
     setSelectedCorridorId('map-area');
     setSearchHint('');
-    setSearchCenter(draggedMapCenter);
-    setMapCameraTarget(draggedMapCenter);
-    setDraggedMapCenter(null);
-    void runSearch(draggedMapCenter, '', category, true);
+    setSearchRadiusKm(draggedArea.radiusKm);
+    setSearchCenter(draggedArea.coords);
+    setMapCameraTarget(draggedArea.coords);
+    const target = draggedArea;
+    setDraggedArea(null);
+    void runSearch(target.coords, '', category, true, target.radiusKm);
   };
 
   const filteredOnlineResults = useMemo(() => {
@@ -717,10 +1136,10 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-              Parkeerplaatsvinder & Onderweg Rusten
+              Wereldwijde Truckparkings & Rustplaatsen
             </h1>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
-              Vind vrachtwagenparkings met druktekleur (groen/oranje/rood) en grootte (klein/groot).
+              Live truckparkings wereldwijd met druktekleur (groen/oranje/rood) en grootte — sleep de kaart of zoek elke stad.
             </p>
           </div>
 
@@ -776,7 +1195,7 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
               type="text"
               value={customQuery}
               onChange={(e) => setCustomQuery(e.target.value)}
-              placeholder="Zoek plaats, snelweg of haven (bijv. Hamburg, Kolding, Göteborg, A1)..."
+              placeholder="Zoek plaats of regio wereldwijd (bijv. Groningen, Antwerpen, Parijs, Madrid, Oslo)..."
               className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 pl-10 pr-3.5 text-sm text-slate-900 dark:text-white"
             />
           </div>
@@ -784,7 +1203,7 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
             type="submit"
             className="min-h-[44px] px-5 rounded-xl bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 text-xs sm:text-sm font-semibold whitespace-nowrap cursor-pointer"
           >
-            Zoek parkings
+            Zoek wereldwijd
           </button>
         </form>
 
@@ -800,7 +1219,7 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
             }`}
           >
             <MapPin className="w-3.5 h-3.5" />
-            <span>Rond mijn locatie</span>
+            <span>Rond mijn locatie (GPS)</span>
           </button>
 
           {PARKING_CORRIDORS.map((c) => (
@@ -854,8 +1273,8 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
               key={`${isDark ? 'dark' : 'light'}-parking`}
               mapId="DEMO_MAP_ID"
               colorScheme={isDark ? 'DARK' : 'LIGHT'}
-              defaultCenter={PARKING_CORRIDORS[0].center}
-              defaultZoom={9}
+              defaultCenter={initialCenter}
+              defaultZoom={8}
               gestureHandling="greedy"
               disableDefaultUI={false}
               streetViewControl={false}
@@ -866,7 +1285,8 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
               <MapCameraSync
                 targetCenter={mapCameraTarget}
                 panTrigger={panTrigger}
-                onUserPanCenter={setDraggedMapCenter}
+                onUserPanCenter={handleUserPan}
+                onViewportIdle={handleViewportIdle}
               />
               <TrafficOverlay enabled={showTraffic} />
               {(showSavedOnly
@@ -929,7 +1349,7 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
           )}
 
           {/* Dragged map re-search CTA */}
-          {draggedMapCenter && !useOfflineMap && !showSavedOnly && (
+          {draggedArea && !useOfflineMap && !showSavedOnly && (
             <button
               type="button"
               onClick={handleSearchDraggedArea}
@@ -962,7 +1382,7 @@ export const ParkingFinder: React.FC<ParkingFinderProps> = ({
               <button
                 type="button"
                 onClick={() => {
-                  void runSearch(searchCenter, searchHint, category, true);
+                  void runSearch(searchCenter, searchHint, category, true, searchRadiusKm);
                 }}
                 className="min-h-[36px] px-2.5 text-xs font-medium text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
               >

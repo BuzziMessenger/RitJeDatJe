@@ -1,22 +1,25 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import {
-  Map as GoogleMap,
-  AdvancedMarker,
-  Pin,
-  useMap,
-  useMapsLibrary,
-} from '@vis.gl/react-google-maps';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowUp,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Compass,
+  CornerUpLeft,
+  CornerUpRight,
   ExternalLink,
+  Flag,
   Flame,
   Fuel,
+  Gauge,
+  LocateFixed,
   Map as MapIcon,
   Navigation,
+  ParkingSquare,
   RefreshCw,
+  RotateCw,
   Route as RouteIcon,
   ShieldAlert,
   Square,
@@ -27,13 +30,12 @@ import {
 import {
   ADR_CLASSES,
   ADR_ELBE_BYPASS_WAYPOINT,
+  ADR_EMS_BYPASS_WAYPOINT,
   DRIVER_COUNTRIES,
   detectCountryFromAddress,
+  getDrivingBanStatus,
 } from '../data/countryRules';
-import { ROUTE_PRESETS } from '../data/ferries';
 import { OFFLINE_TRUCK_PARKING_STOPS } from '../data/offlineCorridor';
-import { useAutocompleteSuggestions } from '../hooks/useAutocompleteSuggestions';
-import { checkAndNotifyMapsQuotaError } from '../hooks/useMapsQuota';
 import { useOnlineStatus } from '../hooks/useOnlineStatus';
 import type {
   AdrClassId,
@@ -46,6 +48,7 @@ import type {
   TruckProfile,
   TruckRouteSettings,
 } from '../types';
+import { LiveLeafletRouteMap } from './LiveLeafletRouteMap';
 import { OfflineCorridorMap } from './OfflineCorridorMap';
 
 interface RouteNavigatorProps {
@@ -61,13 +64,19 @@ interface RouteNavigatorProps {
   onUpdateTruckRouteSettings: (next: TruckRouteSettings) => void;
   savedStops: SavedStop[];
   remainingDriveSeconds: number;
+  remainingDailySeconds?: number;
+  tachoStatus?: 'driving' | 'break' | 'resting' | 'idle';
+  autoStartTachoOnMotion?: boolean;
+  onToggleAutoStartTachoOnMotion?: () => void;
   cachedRoute: CachedRouteSummary | null;
   onSaveCachedRoute: (summary: CachedRouteSummary) => void;
 }
 
-type ComputeRoutesPromise = ReturnType<
-  typeof google.maps.routes.Route.computeRoutes
->;
+interface AddressSuggestion {
+  label: string;
+  lat: number;
+  lng: number;
+}
 
 function haversineMeters(a: LatLngPoint, b: LatLngPoint): number {
   const R = 6371000;
@@ -81,332 +90,276 @@ function haversineMeters(a: LatLngPoint, b: LatLngPoint): number {
   return 2 * R * Math.atan2(Math.sqrt(x), Math.sqrt(1 - x));
 }
 
+function computeBearingDegrees(from: LatLngPoint, to: LatLngPoint): number {
+  const lat1 = (from.lat * Math.PI) / 180;
+  const lat2 = (to.lat * Math.PI) / 180;
+  const dLng = ((to.lng - from.lng) * Math.PI) / 180;
+  const y = Math.sin(dLng) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+function downsamplePath(path: LatLngPoint[], maxPoints = 320): LatLngPoint[] {
+  if (path.length <= maxPoints) return path;
+  const step = Math.ceil(path.length / maxPoints);
+  const sampled: LatLngPoint[] = [];
+  for (let i = 0; i < path.length; i += step) {
+    sampled.push(path[i]);
+  }
+  const last = path[path.length - 1];
+  if (
+    sampled.length === 0 ||
+    sampled[sampled.length - 1].lat !== last.lat ||
+    sampled[sampled.length - 1].lng !== last.lng
+  ) {
+    sampled.push(last);
+  }
+  return sampled;
+}
+
 function formatDuration(minutes: number): string {
-  const h = Math.floor(minutes / 60);
-  const m = minutes % 60;
+  const safeMin = Math.max(0, Math.round(minutes));
+  const h = Math.floor(safeMin / 60);
+  const m = safeMin % 60;
   return h > 0 ? `${h}u ${m.toString().padStart(2, '0')}m` : `${m} min`;
 }
 
-function TrafficOverlay({ enabled }: { enabled: boolean }) {
-  const map = useMap();
-  const layerRef = useRef<google.maps.TrafficLayer | null>(null);
-
-  useEffect(() => {
-    if (!map) return;
-    if (!layerRef.current) {
-      layerRef.current = new google.maps.TrafficLayer();
-    }
-    layerRef.current.setMap(enabled ? map : null);
-
-    return () => {
-      layerRef.current?.setMap(null);
-    };
-  }, [map, enabled]);
-
-  return null;
+function renderManeuverIcon(instruction: string, maneuver?: string) {
+  const txt = `${maneuver ?? ''} ${instruction}`.toLowerCase();
+  if (txt.includes('bestemming') || txt.includes('arrive')) {
+    return <Flag className="w-7 h-7 text-emerald-400 shrink-0" />;
+  }
+  if (txt.includes('rotonde') || txt.includes('roundabout') || txt.includes('rotary') || txt.includes('keer om')) {
+    return <RotateCw className="w-7 h-7 text-amber-400 shrink-0" />;
+  }
+  if (txt.includes('links')) {
+    return <CornerUpLeft className="w-7 h-7 text-amber-400 shrink-0" />;
+  }
+  if (txt.includes('rechts') || txt.includes('afrit') || txt.includes('oprit')) {
+    return <CornerUpRight className="w-7 h-7 text-amber-400 shrink-0" />;
+  }
+  return <ArrowUp className="w-7 h-7 text-amber-400 shrink-0" />;
 }
 
-function NavigationCameraController({
-  isNavigating,
-  focusCoord,
-}: {
-  isNavigating: boolean;
-  focusCoord: LatLngPoint | null;
-}) {
-  const map = useMap();
-
-  useEffect(() => {
-    if (!map || !isNavigating || !focusCoord) return;
-    map.panTo(focusCoord);
-    if ((map.getZoom() ?? 6) < 13) {
-      map.setZoom(14);
-    }
-  }, [map, isNavigating, focusCoord]);
-
-  return null;
+function getTruckSpeedLimitForCountry(country: DriverCountry): number {
+  switch (country) {
+    case 'België':
+      return 90;
+    case 'Nederland':
+    case 'Duitsland':
+    case 'Denemarken':
+    case 'Zweden':
+    case 'Noorwegen':
+    default:
+      return 80;
+  }
 }
 
-function RouteComputeLayer({
-  origin,
-  destination,
-  originCoordsHint,
-  destCoordsHint,
-  truckProfile,
-  truckRouteSettings,
-  computeNonce,
-  onRouteComputed,
-  onLoadingChange,
-  onErrorChange,
-}: {
-  origin: string | LatLngPoint;
-  destination: string | LatLngPoint;
-  originCoordsHint: LatLngPoint;
-  destCoordsHint: LatLngPoint;
-  truckProfile: TruckProfile;
-  truckRouteSettings: TruckRouteSettings;
-  computeNonce: number;
-  onRouteComputed: (summary: CachedRouteSummary) => void;
-  onLoadingChange: (loading: boolean) => void;
-  onErrorChange: (err: string | null) => void;
-}) {
-  const map = useMap();
-  const routesLib = useMapsLibrary('routes');
+function buildFallbackDutchInstruction(step: {
+  name?: string;
+  ref?: string;
+  maneuver?: { type?: string; modifier?: string; exit?: number };
+}): string {
+  const mType = step.maneuver?.type ?? 'continue';
+  const mod = step.maneuver?.modifier;
+  const modNl =
+    mod === 'left'
+      ? 'links'
+      : mod === 'right'
+      ? 'rechts'
+      : mod === 'slight left'
+      ? 'flauw links'
+      : mod === 'slight right'
+      ? 'flauw rechts'
+      : mod === 'sharp left'
+      ? 'scherp links'
+      : mod === 'sharp right'
+      ? 'scherp rechts'
+      : '';
+  const road = step.ref?.split(';')[0] || step.name || '';
+  const onto = road ? ` naar ${road}` : '';
 
-  const polylinesRef = useRef<google.maps.Polyline[]>([]);
-  const lastFetchedKeyRef = useRef<string | null>(null);
-  const inFlightRef = useRef<{
-    key: string;
-    promise: ComputeRoutesPromise;
-  } | null>(null);
+  if (mType === 'depart') return road ? `Vertrek richting ${road}` : 'Vertrek vanaf startpunt';
+  if (mType === 'arrive') return 'U heeft uw bestemming bereikt';
+  if (mType === 'roundabout' || mType === 'rotary') {
+    return step.maneuver?.exit
+      ? `Neem op de rotonde de ${step.maneuver.exit}e afslag${onto}`
+      : `Neem de rotonde${onto}`;
+  }
+  if (mType === 'off ramp') return `Neem de afrit${modNl ? ` ${modNl}` : ''}${onto}`;
+  if (mType === 'on ramp') return `Neem de oprit${modNl ? ` ${modNl}` : ''}${onto}`;
+  if (mType === 'fork') return `Houd ${modNl || 'rechtdoor'} aan${onto}`;
+  if (mType === 'turn') {
+    if (mod === 'left' || mod === 'right') return `Sla ${modNl}af${onto}`;
+    return `Sla ${modNl || ''} af${onto}`.replace(/\s+/g, ' ').trim();
+  }
+  return road ? `Volg ${road}` : 'Volg de weg rechtdoor';
+}
 
-  const originRef = useRef(origin);
-  const destinationRef = useRef(destination);
-  const truckProfileRef = useRef(truckProfile);
-  const settingsRef = useRef(truckRouteSettings);
-  const onRouteComputedRef = useRef(onRouteComputed);
-  const onLoadingRef = useRef(onLoadingChange);
-  const onErrorRef = useRef(onErrorChange);
+interface KnownAdrTunnel {
+  id: string;
+  name: string;
+  category: 'B' | 'C' | 'D' | 'E';
+  coord: LatLngPoint;
+  note: string;
+}
 
-  useEffect(() => {
-    originRef.current = origin;
-    destinationRef.current = destination;
-    truckProfileRef.current = truckProfile;
-    settingsRef.current = truckRouteSettings;
-    onRouteComputedRef.current = onRouteComputed;
-    onLoadingRef.current = onLoadingChange;
-    onErrorRef.current = onErrorChange;
-  });
+const KNOWN_ADR_TUNNELS: KnownAdrTunnel[] = [
+  {
+    id: 'emstunnel',
+    name: 'A31 Emstunnel (Leer)',
+    category: 'B',
+    coord: { lat: 53.218, lng: 7.42 },
+    note: 'A31 Emstunnel (Leer) is Tunnelcategorie B: bij Cat B omgeleid om Leer heen (via B70).',
+  },
+  {
+    id: 'elbtunnel',
+    name: 'A7 Elbtunnel (Hamburg)',
+    category: 'E',
+    coord: { lat: 53.545, lng: 9.914 },
+    note: 'A7 Elbtunnel (Hamburg) is Cat E (05:00–23:00) / Cat C (23:00–05:00): richting noord/zuid omgeleid via A21/B404 Geesthacht.',
+  },
+  {
+    id: 'coentunnel',
+    name: 'A10 Coentunnel (Amsterdam)',
+    category: 'C',
+    coord: { lat: 52.421, lng: 4.871 },
+    note: 'A10 Coentunnel (Amsterdam) is Tunnelcategorie C: controleer omleiding via A10-Oost/Zuid.',
+  },
+  {
+    id: 'beneluxtunnel',
+    name: 'A4 Beneluxtunnel (Rotterdam)',
+    category: 'C',
+    coord: { lat: 51.901, lng: 4.342 },
+    note: 'A4 Beneluxtunnel (Rotterdam) is Tunnelcategorie C: alternatief via A16 Van Brienenoordbrug.',
+  },
+  {
+    id: 'westerscheldetunnel',
+    name: 'N62 Westerscheldetunnel (Zeeland)',
+    category: 'C',
+    coord: { lat: 51.375, lng: 3.828 },
+    note: 'N62 Westerscheldetunnel (Zeeland) is Tunnelcategorie C.',
+  },
+  {
+    id: 'kennedytunnel',
+    name: 'R1 Kennedytunnel (Antwerpen)',
+    category: 'D',
+    coord: { lat: 51.201, lng: 4.377 },
+    note: 'R1 Kennedytunnel (Antwerpen) is Tunnelcategorie D: gebruik eventueel Liefkenshoektunnel (Cat A).',
+  },
+  {
+    id: 'oresundtunnel',
+    name: 'E20 Øresundtunnel (Kopenhagen–Malmö)',
+    category: 'E',
+    coord: { lat: 55.605, lng: 12.712 },
+    note: 'E20 Øresundtunnel (DK–SE) heeft ADR-beperking (Cat B–E): meld vooraf of kies open-dek veerboot.',
+  },
+];
 
-  const originKey =
-    typeof origin === 'string' ? origin.trim() : `${origin.lat},${origin.lng}`;
-  const destKey =
-    typeof destination === 'string'
-      ? destination.trim()
-      : `${destination.lat},${destination.lng}`;
+function isTunnelRestrictedForCargo(
+  tunnelCat: 'B' | 'C' | 'D' | 'E',
+  cargoCode: 'none' | 'B' | 'C' | 'D' | 'E'
+): boolean {
+  if (cargoCode === 'none') return false;
+  const rank: Record<'B' | 'C' | 'D' | 'E', number> = { B: 1, C: 2, D: 3, E: 4 };
+  return rank[cargoCode] <= rank[tunnelCat];
+}
 
-  const adrClass = truckProfile.adrCargo.adrClass;
-  const adrSpec = ADR_CLASSES.find((a) => a.id === adrClass) ?? ADR_CLASSES[0];
-  const needsElbeBypass =
-    adrSpec.avoidElbtunnel &&
-    ((originCoordsHint.lat < 53.55 && destCoordsHint.lat > 53.65) ||
-      (destCoordsHint.lat < 53.55 && originCoordsHint.lat > 53.65));
+function getRelevantAdrTunnelsForPath(
+  path: LatLngPoint[],
+  tunnelCode: 'none' | 'B' | 'C' | 'D' | 'E',
+  needsEmsBypass: boolean,
+  needsElbeBypass: boolean
+): string[] {
+  const notes: string[] = [];
+  if (needsEmsBypass) {
+    notes.push('A31 Emstunnel (Leer, Cat B) vermeden — omleiding via Leer/Papenburg (B70).');
+  }
+  if (needsElbeBypass) {
+    notes.push('A7 Elbtunnel (Hamburg) vermeden — omleiding via A21/B404 Geesthacht / Elbebrücken.');
+  }
+  if (path.length < 2 || tunnelCode === 'none') return notes;
 
-  const modifiersKey = `${truckRouteSettings.cruiseSpeedKmh}:${truckRouteSettings.avoidTolls}:${truckRouteSettings.avoidFerries}:${truckProfile.weightTons}:${adrClass}:${needsElbeBypass}`;
+  const sampled = downsamplePath(path, 260);
+  for (const tunnel of KNOWN_ADR_TUNNELS) {
+    if (tunnel.id === 'emstunnel' && needsEmsBypass) continue;
+    if (tunnel.id === 'elbtunnel' && needsElbeBypass) continue;
+    if (!isTunnelRestrictedForCargo(tunnel.category, tunnelCode)) continue;
 
-  useEffect(() => {
-    if (!originKey || !destKey || !routesLib || !map) return;
-
-    const requestKey = `${originKey}->${destKey}::${modifiersKey}::${computeNonce}`;
-    if (lastFetchedKeyRef.current === requestKey) {
-      polylinesRef.current.forEach((p) => {
-        if (p.getMap() !== map) p.setMap(map);
-      });
-      return;
+    const passesTunnel = sampled.some((pt) => haversineMeters(pt, tunnel.coord) <= 4500);
+    if (passesTunnel) {
+      notes.push(tunnel.note);
     }
+  }
+  return notes;
+}
 
-    let cancelled = false;
-    const reusesInFlight = inFlightRef.current?.key === requestKey;
-    let activePromise: ComputeRoutesPromise;
+interface PersistedNavState {
+  originInput: string;
+  destInput: string;
+  originPin: LatLngPoint;
+  destPin: LatLngPoint;
+  mapMode: 'osm' | 'offline';
+  voiceGuidance: boolean;
+  useLiveGpsOrigin: boolean;
+  gpsTrackingEnabled: boolean;
+}
 
-    if (reusesInFlight && inFlightRef.current) {
-      activePromise = inFlightRef.current.promise;
-    } else {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
+const LIVE_GPS_ORIGIN_LABEL = 'Huidige GPS-locatie';
+const DEFAULT_ORIGIN_LABEL = 'Zuidbroek, Nederland';
+const DEFAULT_DEST_LABEL = 'Hamburg, Duitsland';
+const DEFAULT_ORIGIN_PIN: LatLngPoint = { lat: 53.1686, lng: 6.8669 };
+const DEFAULT_DEST_PIN: LatLngPoint = { lat: 53.5511, lng: 9.9937 };
 
-      const request: google.maps.routes.ComputeRoutesRequest = {
-        origin: originRef.current,
-        destination: destinationRef.current,
-        travelMode: 'DRIVING',
-        routingPreference: 'TRAFFIC_AWARE',
-        ...(needsElbeBypass
-          ? {
-              intermediates: [
-                {
-                  location: ADR_ELBE_BYPASS_WAYPOINT,
-                  via: true,
-                },
-              ],
-            }
-          : {}),
-        routeModifiers: {
-          avoidTolls: settingsRef.current.avoidTolls,
-          avoidFerries: settingsRef.current.avoidFerries,
-        },
-        fields: [
-          'path',
-          'distanceMeters',
-          'durationMillis',
-          'staticDurationMillis',
-          'viewport',
-          'legs',
-        ],
-      };
-
-      activePromise = routesLib.Route.computeRoutes(request);
-      inFlightRef.current = { key: requestKey, promise: activePromise };
+function readInitialNavState(): PersistedNavState {
+  try {
+    const raw = localStorage.getItem('nordiccab_nav_state');
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PersistedNavState>;
+      if (
+        typeof parsed.originInput === 'string' &&
+        typeof parsed.destInput === 'string' &&
+        parsed.originPin &&
+        typeof parsed.originPin.lat === 'number' &&
+        typeof parsed.originPin.lng === 'number' &&
+        parsed.destPin &&
+        typeof parsed.destPin.lat === 'number' &&
+        typeof parsed.destPin.lng === 'number'
+      ) {
+        const useLiveGpsOrigin =
+          typeof parsed.useLiveGpsOrigin === 'boolean'
+            ? parsed.useLiveGpsOrigin
+            : parsed.originInput === DEFAULT_ORIGIN_LABEL ||
+              parsed.originInput === LIVE_GPS_ORIGIN_LABEL;
+        return {
+          originInput: useLiveGpsOrigin
+            ? LIVE_GPS_ORIGIN_LABEL
+            : parsed.originInput,
+          destInput: parsed.destInput,
+          originPin: parsed.originPin,
+          destPin: parsed.destPin,
+          mapMode: parsed.mapMode === 'offline' ? 'offline' : 'osm',
+          voiceGuidance: parsed.voiceGuidance !== false,
+          useLiveGpsOrigin,
+          gpsTrackingEnabled: parsed.gpsTrackingEnabled !== false,
+        };
+      }
     }
-
-    onErrorRef.current(null);
-    onLoadingRef.current(true);
-
-    activePromise
-      .then(({ routes }) => {
-        if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) {
-          inFlightRef.current = null;
-        }
-        lastFetchedKeyRef.current = requestKey;
-        onLoadingRef.current(false);
-
-        if (!routes || routes.length === 0) {
-          onErrorRef.current(
-            'Geen geschikte vrachtwagenroute gevonden tussen deze locaties.'
-          );
-          return;
-        }
-
-        const primaryRoute = routes[0];
-        const newPolylines = primaryRoute.createPolylines();
-        const isAdr = truckProfileRef.current.adrCargo.adrClass !== 'none';
-        newPolylines.forEach((polyline) => {
-          polyline.setOptions({
-            strokeColor: isAdr ? '#A855F7' : '#F59E0B',
-            strokeWeight: 6,
-            strokeOpacity: 0.92,
-          });
-          polyline.setMap(map);
-        });
-        polylinesRef.current = newPolylines;
-
-        if (primaryRoute.viewport) {
-          map.fitBounds(primaryRoute.viewport, 48);
-        }
-
-        const distanceKm = Math.round((primaryRoute.distanceMeters ?? 0) / 1000);
-        const carDurationMinutes = Math.round(
-          (primaryRoute.durationMillis ?? 0) / 60000
-        );
-        const staticMinutes = Math.round(
-          (primaryRoute.staticDurationMillis ??
-            primaryRoute.durationMillis ??
-            0) / 60000
-        );
-        const trafficDelayMinutes = Math.max(
-          0,
-          carDurationMinutes - staticMinutes
-        );
-
-        const cruiseSpeed = settingsRef.current.cruiseSpeedKmh || 85;
-        const rawTruckDrive = Math.round(
-          (distanceKm / cruiseSpeed) * 60 + trafficDelayMinutes
-        );
-        const truckDriveMinutes = Math.max(carDurationMinutes, rawTruckDrive);
-        const requiredBreakMinutes = Math.floor(truckDriveMinutes / 270) * 45;
-        const requiredDailyRestMinutes =
-          Math.floor(truckDriveMinutes / 540) * 660;
-        const totalTruckDurationMinutes =
-          truckDriveMinutes + requiredBreakMinutes + requiredDailyRestMinutes;
-
-        const effectiveLitersPer100Km =
-          settingsRef.current.fuelLitersPer100Km +
-          Math.max(0, truckProfileRef.current.weightTons - 25) * 0.35;
-        const estimatedFuelLiters = Math.round(
-          (distanceKm / 100) * effectiveLitersPer100Km
-        );
-
-        const rawSteps = primaryRoute.legs?.[0]?.steps ?? [];
-        const steps: RouteStepItem[] = rawSteps
-          .filter((s) => Boolean(s.instructions))
-          .slice(0, 35)
-          .map((s) => ({
-            instruction: s.instructions ?? '',
-            distanceText:
-              s.localizedValues?.distance ??
-              `${(s.distanceMeters / 1000).toFixed(1)} km`,
-            distanceMeters: s.distanceMeters,
-            maneuver: s.maneuver ?? undefined,
-            startLatLng: s.startLocation
-              ? { lat: s.startLocation.lat, lng: s.startLocation.lng }
-              : undefined,
-            endLatLng: s.endLocation
-              ? { lat: s.endLocation.lat, lng: s.endLocation.lng }
-              : undefined,
-          }));
-
-        const activeAdr =
-          ADR_CLASSES.find(
-            (a) => a.id === truckProfileRef.current.adrCargo.adrClass
-          ) ?? ADR_CLASSES[0];
-
-        onRouteComputedRef.current({
-          originLabel:
-            typeof originRef.current === 'string'
-              ? originRef.current
-              : 'Huidige GPS-locatie',
-          destinationLabel:
-            typeof destinationRef.current === 'string'
-              ? destinationRef.current
-              : 'Geselecteerde bestemming',
-          distanceKm,
-          carDurationMinutes,
-          truckDriveMinutes,
-          requiredBreakMinutes,
-          requiredDailyRestMinutes,
-          totalTruckDurationMinutes,
-          trafficDelayMinutes,
-          estimatedFuelLiters,
-          adrModeLabel:
-            activeAdr.id !== 'none'
-              ? `${activeAdr.shortLabel}${
-                  truckProfileRef.current.adrCargo.unNumber
-                    ? ` · ${truckProfileRef.current.adrCargo.unNumber}`
-                    : ''
-                } (Cat ${truckProfileRef.current.adrCargo.tunnelCode})`
-              : undefined,
-          adrBypassNotes:
-            activeAdr.id !== 'none' ? activeAdr.bypassNotes : undefined,
-          updatedAt: new Date().toLocaleTimeString('nl-NL', {
-            hour: '2-digit',
-            minute: '2-digit',
-          }),
-          steps,
-        });
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        if (inFlightRef.current?.key === requestKey) {
-          inFlightRef.current = null;
-        }
-        lastFetchedKeyRef.current = requestKey;
-        onLoadingRef.current(false);
-        checkAndNotifyMapsQuotaError(err);
-        onErrorRef.current(
-          'Kan de live route nu niet ophalen. Gebruik de interactieve Offline Corridor-Kaart of opgeslagen instructies.'
-        );
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [
-    routesLib,
-    map,
-    originKey,
-    destKey,
-    modifiersKey,
-    needsElbeBypass,
-    computeNonce,
-  ]);
-
-  useEffect(() => {
-    return () => {
-      polylinesRef.current.forEach((p) => p.setMap(null));
-      polylinesRef.current = [];
-    };
-  }, []);
-
-  return null;
+  } catch {
+    // ignore storage errors
+  }
+  return {
+    originInput: LIVE_GPS_ORIGIN_LABEL,
+    destInput: DEFAULT_DEST_LABEL,
+    originPin: DEFAULT_ORIGIN_PIN,
+    destPin: DEFAULT_DEST_PIN,
+    mapMode: 'osm',
+    voiceGuidance: true,
+    useLiveGpsOrigin: true,
+    gpsTrackingEnabled: true,
+  };
 }
 
 export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
@@ -422,50 +375,107 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
   onUpdateTruckRouteSettings,
   savedStops,
   remainingDriveSeconds,
+  remainingDailySeconds = 9 * 3600,
+  tachoStatus = 'idle',
+  autoStartTachoOnMotion = true,
   cachedRoute,
   onSaveCachedRoute,
 }) => {
   const isOnline = useOnlineStatus();
-  const placesLib = useMapsLibrary('places');
+  const initialNav = useMemo(() => readInitialNavState(), []);
 
-  const [selectedPresetId, setSelectedPresetId] = useState<string>(
-    ROUTE_PRESETS[0].id
-  );
-  const [originInput, setOriginInput] = useState<string>(
-    ROUTE_PRESETS[0].origin
-  );
-  const [destInput, setDestInput] = useState<string>(
-    ROUTE_PRESETS[0].destination
-  );
+  const [originInput, setOriginInput] = useState<string>(initialNav.originInput);
+  const [destInput, setDestInput] = useState<string>(initialNav.destInput);
   const [activeOrigin, setActiveOrigin] = useState<string | LatLngPoint>(
-    ROUTE_PRESETS[0].origin
+    initialNav.originPin
   );
   const [activeDest, setActiveDest] = useState<string | LatLngPoint>(
-    ROUTE_PRESETS[0].destination
+    initialNav.destPin
   );
-  const [originPin, setOriginPin] = useState<LatLngPoint>(
-    ROUTE_PRESETS[0].originCoords
-  );
-  const [destPin, setDestPin] = useState<LatLngPoint>(
-    ROUTE_PRESETS[0].destinationCoords
+  const [originPin, setOriginPin] = useState<LatLngPoint>(initialNav.originPin);
+  const [destPin, setDestPin] = useState<LatLngPoint>(initialNav.destPin);
+  const [liveRoutePath, setLiveRoutePath] = useState<LatLngPoint[]>(
+    cachedRoute?.path ?? []
   );
 
-  const [showTraffic, setShowTraffic] = useState<boolean>(true);
-  const [mapMode, setMapMode] = useState<'auto' | 'offline'>('auto');
+  const [mapMode, setMapMode] = useState<'osm' | 'offline'>(initialNav.mapMode);
   const [computeNonce, setComputeNonce] = useState<number>(0);
   const [isLoadingRoute, setIsLoadingRoute] = useState<boolean>(false);
   const [routeError, setRouteError] = useState<string | null>(null);
+
+  // Live address suggestions from Nominatim /api/geocode-suggest
   const [showOriginSuggest, setShowOriginSuggest] = useState(false);
   const [showDestSuggest, setShowDestSuggest] = useState(false);
+  const [originSuggestions, setOriginSuggestions] = useState<AddressSuggestion[]>([]);
+  const [destSuggestions, setDestSuggestions] = useState<AddressSuggestion[]>([]);
 
-  // Built-in Turn-by-Turn Cab Navigation State
-  const [isNavigating, setIsNavigating] = useState<boolean>(false);
+  // Built-in Turn-by-Turn Cab Navigation & Live GPS State
+  const [useLiveGpsOrigin, setUseLiveGpsOrigin] = useState<boolean>(
+    initialNav.useLiveGpsOrigin
+  );
+  const [gpsTrackingEnabled, setGpsTrackingEnabled] = useState<boolean>(
+    initialNav.gpsTrackingEnabled
+  );
+  const [isNavigating, setIsNavigating] = useState<boolean>(() =>
+    Boolean(
+      cachedRoute &&
+        cachedRoute.steps.length > 0 &&
+        initialNav.gpsTrackingEnabled
+    )
+  );
+  const [gpsError, setGpsError] = useState<string | null>(null);
   const [navStepIdx, setNavStepIdx] = useState<number>(0);
-  const [voiceGuidance, setVoiceGuidance] = useState<boolean>(true);
+  const [voiceGuidance, setVoiceGuidance] = useState<boolean>(initialNav.voiceGuidance);
   const [liveGpsPos, setLiveGpsPos] = useState<LatLngPoint | null>(null);
   const [liveSpeedKmh, setLiveSpeedKmh] = useState<number | null>(null);
+  const [liveHeadingDeg, setLiveHeadingDeg] = useState<number | null>(null);
+  const [gpsAccuracyMeters, setGpsAccuracyMeters] = useState<number | null>(null);
   const [distToTurnMeters, setDistToTurnMeters] = useState<number | null>(null);
+
   const lastSpokenStepRef = useRef<number>(-1);
+  const announcedStageRef = useRef<{ stepIdx: number; stage: 'init' | '300m' | 'now' | 'arrived' }>({
+    stepIdx: -1,
+    stage: 'init',
+  });
+  const lastSpeedAlertAtRef = useRef<number>(0);
+  const lastComputedKeyRef = useRef<string>('');
+  const prevGpsFixRef = useRef<{ pos: LatLngPoint; ts: number } | null>(null);
+  const lastRerouteAtRef = useRef<number>(0);
+  const wakeLockRef = useRef<{ release: () => Promise<void> } | null>(null);
+  const userManuallyStoppedNavRef = useRef<boolean>(false);
+  const appliedInitialGpsOriginRef = useRef<boolean>(false);
+  const onSaveCachedRouteRef = useRef(onSaveCachedRoute);
+
+  useEffect(() => {
+    onSaveCachedRouteRef.current = onSaveCachedRoute;
+  }, [onSaveCachedRoute]);
+
+  useEffect(() => {
+    try {
+      const payload: PersistedNavState = {
+        originInput,
+        destInput,
+        originPin,
+        destPin,
+        mapMode,
+        voiceGuidance,
+        useLiveGpsOrigin,
+        gpsTrackingEnabled,
+      };
+      localStorage.setItem('nordiccab_nav_state', JSON.stringify(payload));
+    } catch {
+      // ignore storage errors
+    }
+  }, [
+    originInput,
+    destInput,
+    originPin,
+    destPin,
+    mapMode,
+    voiceGuidance,
+    useLiveGpsOrigin,
+    gpsTrackingEnabled,
+  ]);
 
   const useOfflineMap = !isOnline || mapMode === 'offline';
   const isAdrActive = truckProfile.adrCargo.adrClass !== 'none';
@@ -473,12 +483,67 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
     ADR_CLASSES.find((a) => a.id === truckProfile.adrCargo.adrClass) ??
     ADR_CLASSES[0];
 
-  const originAutocomplete = useAutocompleteSuggestions(
-    showOriginSuggest ? originInput : ''
-  );
-  const destAutocomplete = useAutocompleteSuggestions(
-    showDestSuggest ? destInput : ''
-  );
+  // Fetch debounced address suggestions for origin
+  useEffect(() => {
+    if (!isOnline || !showOriginSuggest) {
+      setOriginSuggestions([]);
+      return;
+    }
+    const q = originInput.trim();
+    if (q.length < 3 || q === 'Huidige GPS-locatie') {
+      setOriginSuggestions([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/geocode-suggest?q=${encodeURIComponent(q)}`);
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { suggestions?: AddressSuggestion[] };
+        if (!cancelled) {
+          setOriginSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
+        }
+      } catch {
+        if (!cancelled) setOriginSuggestions([]);
+      }
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [originInput, showOriginSuggest, isOnline]);
+
+  // Fetch debounced address suggestions for destination
+  useEffect(() => {
+    if (!isOnline || !showDestSuggest) {
+      setDestSuggestions([]);
+      return;
+    }
+    const q = destInput.trim();
+    if (q.length < 3) {
+      setDestSuggestions([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const res = await fetch(`/api/geocode-suggest?q=${encodeURIComponent(q)}`);
+        if (!res.ok || cancelled) return;
+        const data = (await res.json()) as { suggestions?: AddressSuggestion[] };
+        if (!cancelled) {
+          setDestSuggestions(Array.isArray(data.suggestions) ? data.suggestions : []);
+        }
+      } catch {
+        if (!cancelled) setDestSuggestions([]);
+      }
+    }, 320);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [destInput, showDestSuggest, isOnline]);
 
   const speakNavInstruction = useCallback(
     (text: string) => {
@@ -489,64 +554,634 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
       ) {
         return;
       }
-      window.speechSynthesis.cancel();
-      const utt = new SpeechSynthesisUtterance(text);
-      utt.lang = 'nl-NL';
-      utt.rate = 0.96;
-      window.speechSynthesis.speak(utt);
+      try {
+        window.speechSynthesis.cancel();
+        const utt = new SpeechSynthesisUtterance(text);
+        utt.lang = 'nl-NL';
+        utt.rate = 0.96;
+        window.speechSynthesis.speak(utt);
+      } catch {
+        // Ignore speech autoplay restrictions prior to user gesture
+      }
     },
     [voiceGuidance]
   );
 
-  // Speak instruction whenever step advances during built-in navigation
+  // Automatically start live turn-by-turn cab navigation as soon as route steps are ready
+  useEffect(() => {
+    if (
+      !isNavigating &&
+      !userManuallyStoppedNavRef.current &&
+      gpsTrackingEnabled &&
+      cachedRoute &&
+      cachedRoute.steps.length > 0
+    ) {
+      setIsNavigating(true);
+    }
+  }, [isNavigating, gpsTrackingEnabled, cachedRoute]);
+
+  // Immediately acquire current GPS position on mount when live GPS origin is enabled
+  useEffect(() => {
+    if (!gpsTrackingEnabled || !useLiveGpsOrigin || appliedInitialGpsOriginRef.current) {
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        if (appliedInitialGpsOriginRef.current) return;
+        const coords = {
+          lat: pos.coords.latitude,
+          lng: pos.coords.longitude,
+        };
+        appliedInitialGpsOriginRef.current = true;
+        setLiveGpsPos(coords);
+        if (Number.isFinite(pos.coords.accuracy)) {
+          setGpsAccuracyMeters(Math.round(pos.coords.accuracy));
+        }
+        setGpsError(null);
+        setOriginInput(LIVE_GPS_ORIGIN_LABEL);
+        setActiveOrigin(coords);
+        setOriginPin(coords);
+        setNavStepIdx(0);
+        setComputeNonce((n) => n + 1);
+      },
+      () => {
+        // Silent fallback: watchPosition keeps trying and reports error if needed
+      },
+      { enableHighAccuracy: true, maximumAge: 15000, timeout: 7000 }
+    );
+  }, [gpsTrackingEnabled, useLiveGpsOrigin]);
+
+  // Real Live Route Computation via /api/route (OSRM) + ADR tunnel bypasses
+  useEffect(() => {
+    if (!isOnline) return;
+
+    const originKey =
+      typeof activeOrigin === 'string'
+        ? activeOrigin.trim()
+        : `${activeOrigin.lat.toFixed(4)},${activeOrigin.lng.toFixed(4)}`;
+    const destKey =
+      typeof activeDest === 'string'
+        ? activeDest.trim()
+        : `${activeDest.lat.toFixed(4)},${activeDest.lng.toFixed(4)}`;
+
+    if (!originKey || !destKey) return;
+
+    const adrClass = truckProfile.adrCargo.adrClass;
+    const tunnelCode = truckProfile.adrCargo.tunnelCode;
+    const requestKey = [
+      originKey,
+      destKey,
+      originPin.lat.toFixed(4),
+      originPin.lng.toFixed(4),
+      destPin.lat.toFixed(4),
+      destPin.lng.toFixed(4),
+      adrClass,
+      tunnelCode,
+      truckProfile.heightMeters.toFixed(2),
+      truckProfile.weightTons.toFixed(1),
+      truckProfile.lengthMeters.toFixed(1),
+      truckRouteSettings.avoidTolls ? '1' : '0',
+      truckRouteSettings.avoidFerries ? '1' : '0',
+      truckRouteSettings.cruiseSpeedKmh,
+      truckRouteSettings.fuelLitersPer100Km,
+      computeNonce,
+    ].join('::');
+
+    if (lastComputedKeyRef.current === requestKey) return;
+
+    let cancelled = false;
+
+    const resolveAddressIfString = async (
+      val: string | LatLngPoint,
+      fallback: LatLngPoint
+    ): Promise<LatLngPoint> => {
+      if (typeof val !== 'string') return val;
+      if (val === 'Huidige GPS-locatie') return fallback;
+      try {
+        const res = await fetch(`/api/geocode?q=${encodeURIComponent(val)}`);
+        if (res.ok) {
+          const d = (await res.json()) as { lat?: number; lng?: number };
+          if (typeof d.lat === 'number' && typeof d.lng === 'number') {
+            return { lat: d.lat, lng: d.lng };
+          }
+        }
+      } catch {
+        // fallback to hint pin
+      }
+      return fallback;
+    };
+
+    const run = async () => {
+      setIsLoadingRoute(true);
+      setRouteError(null);
+
+      try {
+        const [resolvedStart, resolvedEnd] = await Promise.all([
+          resolveAddressIfString(activeOrigin, originPin),
+          resolveAddressIfString(activeDest, destPin),
+        ]);
+
+        if (cancelled) return;
+
+        if (
+          Math.abs(resolvedStart.lat - originPin.lat) > 0.0005 ||
+          Math.abs(resolvedStart.lng - originPin.lng) > 0.0005
+        ) {
+          setOriginPin(resolvedStart);
+        }
+        if (
+          Math.abs(resolvedEnd.lat - destPin.lat) > 0.0005 ||
+          Math.abs(resolvedEnd.lng - destPin.lng) > 0.0005
+        ) {
+          setDestPin(resolvedEnd);
+        }
+
+        // ADR Tunnel check using exact resolved coordinates
+        const adrSpec =
+          ADR_CLASSES.find((a) => a.id === adrClass) ?? ADR_CLASSES[0];
+        const crossesHamburgNorthSouth =
+          (resolvedStart.lat < 53.55 && resolvedEnd.lat > 53.65) ||
+          (resolvedEnd.lat < 53.55 && resolvedStart.lat > 53.65);
+        const northPt =
+          resolvedEnd.lat > resolvedStart.lat ? resolvedEnd : resolvedStart;
+        const usesA7CorridorNorth = northPt.lng < 10.35 && northPt.lng > 8.6;
+        const needsElbeBypass =
+          adrSpec.avoidElbtunnel &&
+          crossesHamburgNorthSouth &&
+          usesA7CorridorNorth;
+
+        const crossesEastGroningenToLeer =
+          (resolvedStart.lng >= 6.2 &&
+            resolvedStart.lng <= 7.35 &&
+            resolvedStart.lat >= 52.8 &&
+            resolvedStart.lat <= 53.5 &&
+            resolvedEnd.lng >= 7.45) ||
+          (resolvedEnd.lng >= 6.2 &&
+            resolvedEnd.lng <= 7.35 &&
+            resolvedEnd.lat >= 52.8 &&
+            resolvedEnd.lat <= 53.5 &&
+            resolvedStart.lng >= 7.45);
+        const needsEmsBypass =
+          adrClass !== 'none' &&
+          tunnelCode === 'B' &&
+          crossesEastGroningenToLeer;
+
+        const waypoints: LatLngPoint[] = [
+          resolvedStart,
+          ...(needsEmsBypass ? [ADR_EMS_BYPASS_WAYPOINT] : []),
+          ...(needsElbeBypass ? [ADR_ELBE_BYPASS_WAYPOINT] : []),
+          resolvedEnd,
+        ];
+
+        let distanceMeters = 0;
+        let durationSeconds = 0;
+        let path: LatLngPoint[] = [];
+        let steps: RouteStepItem[] = [];
+
+        const serverResp = await fetch('/api/route', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            waypoints,
+            truckOptions: {
+              heightMeters: truckProfile.heightMeters,
+              weightTons: truckProfile.weightTons,
+              lengthMeters: truckProfile.lengthMeters,
+              hazmat: adrClass !== 'none',
+              avoidTolls: truckRouteSettings.avoidTolls,
+              avoidFerries: truckRouteSettings.avoidFerries,
+              cruiseSpeedKmh: truckRouteSettings.cruiseSpeedKmh,
+            },
+          }),
+        });
+
+        if (serverResp.ok) {
+          const data = (await serverResp.json()) as {
+            distanceMeters: number;
+            durationSeconds: number;
+            path: LatLngPoint[];
+            steps: RouteStepItem[];
+          };
+          distanceMeters = data.distanceMeters;
+          durationSeconds = data.durationSeconds;
+          path = data.path ?? [];
+          steps = data.steps ?? [];
+        } else {
+          // Direct OSRM client fallback if proxy unavailable
+          const coordStr = waypoints.map((w) => `${w.lng},${w.lat}`).join(';');
+          const osrmRes = await fetch(
+            `https://router.project-osrm.org/route/v1/driving/${coordStr}?overview=full&geometries=geojson&steps=true`
+          );
+          if (!osrmRes.ok) {
+            throw new Error('Routeservice gaf geen geldig antwoord.');
+          }
+          const osrmData = (await osrmRes.json()) as {
+            routes?: Array<{
+              distance: number;
+              duration: number;
+              geometry?: { coordinates?: Array<[number, number]> };
+              legs?: Array<{
+                steps?: Array<{
+                  distance: number;
+                  name?: string;
+                  ref?: string;
+                  maneuver?: {
+                    type?: string;
+                    modifier?: string;
+                    exit?: number;
+                    location?: [number, number];
+                  };
+                }>;
+              }>;
+            }>;
+          };
+          const fallbackRoute = osrmData.routes?.[0];
+          if (!fallbackRoute) {
+            throw new Error('Geen route gevonden tussen deze locaties.');
+          }
+          distanceMeters = Math.round(fallbackRoute.distance);
+          durationSeconds = Math.round(fallbackRoute.duration);
+          path = (fallbackRoute.geometry?.coordinates ?? []).map(([lng, lat]) => ({
+            lat,
+            lng,
+          }));
+          const rawSteps = (fallbackRoute.legs ?? []).flatMap(
+            (l) => l.steps ?? []
+          );
+          steps = rawSteps.map((s, idx) => {
+            const nextStep = rawSteps[idx + 1];
+            const distM = Math.round(s.distance ?? 0);
+            return {
+              instruction: buildFallbackDutchInstruction(s),
+              distanceText:
+                distM < 1000
+                  ? `${Math.max(10, Math.round(distM / 10) * 10)} m`
+                  : `${(distM / 1000).toFixed(1)} km`,
+              distanceMeters: distM,
+              maneuver: s.maneuver?.type,
+              startLatLng: s.maneuver?.location
+                ? { lat: s.maneuver.location[1], lng: s.maneuver.location[0] }
+                : undefined,
+              endLatLng: nextStep?.maneuver?.location
+                ? {
+                    lat: nextStep.maneuver.location[1],
+                    lng: nextStep.maneuver.location[0],
+                  }
+                : resolvedEnd,
+            };
+          });
+        }
+
+        if (cancelled) return;
+
+        lastComputedKeyRef.current = requestKey;
+        setLiveRoutePath(path);
+
+        const distanceKm = Math.max(1, Math.round(distanceMeters / 1000));
+        const carDurationMinutes = Math.max(1, Math.round(durationSeconds / 60));
+        const cruiseSpeed = truckRouteSettings.cruiseSpeedKmh || 85;
+        const truckDriveMinutes = Math.max(
+          carDurationMinutes,
+          Math.round((distanceKm / cruiseSpeed) * 60)
+        );
+        const requiredBreakMinutes = Math.floor(truckDriveMinutes / 270) * 45;
+        const requiredDailyRestMinutes =
+          Math.floor(truckDriveMinutes / 540) * 660;
+        const totalTruckDurationMinutes =
+          truckDriveMinutes + requiredBreakMinutes + requiredDailyRestMinutes;
+        const effectiveLitersPer100Km =
+          truckRouteSettings.fuelLitersPer100Km +
+          Math.max(0, truckProfile.weightTons - 25) * 0.35;
+        const estimatedFuelLiters = Math.round(
+          (distanceKm / 100) * effectiveLitersPer100Km
+        );
+
+        const activeBypassNotes =
+          adrSpec.id !== 'none'
+            ? getRelevantAdrTunnelsForPath(
+                path,
+                tunnelCode,
+                needsEmsBypass,
+                needsElbeBypass
+              )
+            : [];
+
+        onSaveCachedRouteRef.current({
+          originLabel: originInput.trim() || 'Startpunt',
+          destinationLabel: destInput.trim() || 'Bestemming',
+          distanceKm,
+          carDurationMinutes,
+          truckDriveMinutes,
+          requiredBreakMinutes,
+          requiredDailyRestMinutes,
+          totalTruckDurationMinutes,
+          trafficDelayMinutes: 0,
+          estimatedFuelLiters,
+          adrModeLabel:
+            adrSpec.id !== 'none'
+              ? `${adrSpec.shortLabel}${
+                  truckProfile.adrCargo.unNumber
+                    ? ` · ${truckProfile.adrCargo.unNumber}`
+                    : ''
+                } (Cat ${tunnelCode})`
+              : undefined,
+          adrBypassNotes:
+            adrSpec.id !== 'none' ? activeBypassNotes : undefined,
+          updatedAt: new Date().toLocaleTimeString('nl-NL', {
+            hour: '2-digit',
+            minute: '2-digit',
+          }),
+          path: downsamplePath(path, 320),
+          steps,
+        });
+      } catch (err) {
+        if (cancelled) return;
+        setRouteError(
+          err instanceof Error
+            ? err.message
+            : 'Kan route nu niet berekenen. Controleer de opgegeven plaatsen.'
+        );
+      } finally {
+        if (!cancelled) {
+          setIsLoadingRoute(false);
+        }
+      }
+    };
+
+    void run();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    isOnline,
+    activeOrigin,
+    activeDest,
+    originPin,
+    destPin,
+    originInput,
+    destInput,
+    truckProfile.adrCargo.adrClass,
+    truckProfile.adrCargo.tunnelCode,
+    truckProfile.adrCargo.unNumber,
+    truckProfile.heightMeters,
+    truckProfile.weightTons,
+    truckProfile.lengthMeters,
+    truckRouteSettings.avoidTolls,
+    truckRouteSettings.avoidFerries,
+    truckRouteSettings.cruiseSpeedKmh,
+    truckRouteSettings.fuelLitersPer100Km,
+    computeNonce,
+  ]);
+
+  // Keep screen awake during active cab navigation when supported
+  useEffect(() => {
+    let active = true;
+    const navWithWakeLock = navigator as Navigator & {
+      wakeLock?: { request: (type: 'screen') => Promise<{ release: () => Promise<void> }> };
+    };
+
+    if (isNavigating && navWithWakeLock.wakeLock) {
+      navWithWakeLock.wakeLock
+        .request('screen')
+        .then((sentinel) => {
+          if (active) {
+            wakeLockRef.current = sentinel;
+          } else {
+            void sentinel.release();
+          }
+        })
+        .catch(() => {
+          // Silent ignore if device blocks wake lock
+        });
+    }
+
+    return () => {
+      active = false;
+      if (wakeLockRef.current) {
+        void wakeLockRef.current.release().catch(() => {});
+        wakeLockRef.current = null;
+      }
+    };
+  }, [isNavigating]);
+
+  // Speak initial instruction when step index changes during built-in navigation
   useEffect(() => {
     if (!isNavigating || !cachedRoute || cachedRoute.steps.length === 0) return;
     if (lastSpokenStepRef.current === navStepIdx) return;
     lastSpokenStepRef.current = navStepIdx;
+    announcedStageRef.current = { stepIdx: navStepIdx, stage: 'init' };
     const step = cachedRoute.steps[navStepIdx];
     if (step) {
-      speakNavInstruction(`${step.distanceText}: ${step.instruction}`);
+      speakNavInstruction(`Over ${step.distanceText}: ${step.instruction}`);
     }
   }, [isNavigating, navStepIdx, cachedRoute, speakNavInstruction]);
 
-  // Live GPS Watch for Built-In Turn-by-Turn Navigation
+  // Live Browser GPS Watch: real speed calculation, overspeed alert, forward step match & distance-triggered voice prompts
   useEffect(() => {
-    if (!isNavigating || !navigator.geolocation) return;
+    if (!isNavigating && !gpsTrackingEnabled) return;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) {
+      setGpsError('Dit apparaat ondersteunt geen GPS-locatiebepaling.');
+      return;
+    }
+
+    setGpsError(null);
+    const truckSpeedLimit = getTruckSpeedLimitForCountry(activeCountry);
+
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         const current = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
         };
+        const fixTs = pos.timestamp || Date.now();
+        const accuracyM = Number.isFinite(pos.coords.accuracy)
+          ? Math.round(pos.coords.accuracy)
+          : null;
+
         setLiveGpsPos(current);
-        if (pos.coords.speed !== null && !Number.isNaN(pos.coords.speed)) {
-          setLiveSpeedKmh(Math.round(pos.coords.speed * 3.6));
+        setGpsAccuracyMeters(accuracyM);
+        setGpsError(null);
+
+        if (useLiveGpsOrigin && !appliedInitialGpsOriginRef.current) {
+          appliedInitialGpsOriginRef.current = true;
+          setOriginInput(LIVE_GPS_ORIGIN_LABEL);
+          setActiveOrigin(current);
+          setOriginPin(current);
+          setNavStepIdx(0);
+          setComputeNonce((n) => n + 1);
         }
+
+        // Speed: prefer native GNSS speed; otherwise derive from consecutive accurate GPS fixes
+        let measuredSpeedKmh: number | null = null;
+        if (
+          pos.coords.speed !== null &&
+          !Number.isNaN(pos.coords.speed) &&
+          pos.coords.speed >= 0
+        ) {
+          measuredSpeedKmh = Math.round(pos.coords.speed * 3.6);
+        } else if (prevGpsFixRef.current) {
+          const dtSec = (fixTs - prevGpsFixRef.current.ts) / 1000;
+          const distM = haversineMeters(prevGpsFixRef.current.pos, current);
+          if (dtSec >= 1 && (accuracyM === null || accuracyM <= 75)) {
+            if (distM >= 3) {
+              const rawKmh = (distM / dtSec) * 3.6;
+              if (rawKmh <= 140) {
+                measuredSpeedKmh = Math.round(rawKmh);
+              }
+            } else if (dtSec >= 10) {
+              measuredSpeedKmh = 0;
+            }
+          }
+        }
+
+        if (measuredSpeedKmh !== null) {
+          setLiveSpeedKmh(measuredSpeedKmh);
+          if (
+            isNavigating &&
+            measuredSpeedKmh > Math.max(92, truckSpeedLimit + 8) &&
+            Date.now() - lastSpeedAlertAtRef.current > 35_000
+          ) {
+            lastSpeedAlertAtRef.current = Date.now();
+            speakNavInstruction(
+              `Let op snelheid: ${measuredSpeedKmh} kilometer per uur.`
+            );
+          }
+        }
+
+        if (
+          pos.coords.heading !== null &&
+          !Number.isNaN(pos.coords.heading) &&
+          pos.coords.heading >= 0
+        ) {
+          setLiveHeadingDeg(Math.round(pos.coords.heading));
+        } else if (
+          prevGpsFixRef.current &&
+          haversineMeters(prevGpsFixRef.current.pos, current) > 8
+        ) {
+          setLiveHeadingDeg(
+            Math.round(computeBearingDegrees(prevGpsFixRef.current.pos, current))
+          );
+        }
+        prevGpsFixRef.current = { pos: current, ts: fixTs };
+
+        if (!isNavigating) return;
 
         const steps = cachedRoute?.steps ?? [];
         const currentStep = steps[navStepIdx];
+        const isFinalStep = navStepIdx >= steps.length - 1;
+
         if (currentStep?.endLatLng) {
-          const dist = Math.round(haversineMeters(current, currentStep.endLatLng));
+          const dist = Math.round(
+            haversineMeters(current, currentStep.endLatLng)
+          );
           setDistToTurnMeters(dist);
-          if (dist < 85 && navStepIdx < steps.length - 1) {
+
+          // Distance-triggered Dutch turn-by-turn voice alerts (300m -> 95m -> arrival)
+          if (isFinalStep && dist <= 65) {
+            if (announcedStageRef.current.stage !== 'arrived') {
+              announcedStageRef.current = { stepIdx: navStepIdx, stage: 'arrived' };
+              speakNavInstruction('U heeft uw bestemming bereikt.');
+            }
+          } else if (dist <= 95) {
+            if (
+              announcedStageRef.current.stepIdx !== navStepIdx ||
+              (announcedStageRef.current.stage !== 'now' &&
+                announcedStageRef.current.stage !== 'arrived')
+            ) {
+              announcedStageRef.current = { stepIdx: navStepIdx, stage: 'now' };
+              speakNavInstruction(`Nu: ${currentStep.instruction}`);
+            }
+          } else if (dist <= 350 && dist > 110) {
+            if (
+              announcedStageRef.current.stepIdx !== navStepIdx ||
+              announcedStageRef.current.stage === 'init'
+            ) {
+              announcedStageRef.current = { stepIdx: navStepIdx, stage: '300m' };
+              speakNavInstruction(`Over 300 meter: ${currentStep.instruction}`);
+            }
+          }
+
+          if (dist < 75 && navStepIdx < steps.length - 1) {
             setNavStepIdx((i) => Math.min(steps.length - 1, i + 1));
+          } else {
+            // Smart forward step sync if truck joined partway or skipped GPS fix
+            const maxLookahead = Math.min(steps.length - 1, navStepIdx + 6);
+            for (let k = navStepIdx + 1; k <= maxLookahead; k++) {
+              const sStart = steps[k]?.startLatLng;
+              if (sStart && haversineMeters(current, sStart) < 65) {
+                setNavStepIdx(k);
+                break;
+              }
+            }
+          }
+        }
+
+        // Off-route detection (> 450m from active polyline, max once per 25s)
+        const activePath =
+          liveRoutePath.length > 1 ? liveRoutePath : cachedRoute?.path ?? [];
+        if (
+          activePath.length > 2 &&
+          Date.now() - lastRerouteAtRef.current > 25_000
+        ) {
+          const sampleStep = Math.max(1, Math.floor(activePath.length / 100));
+          let minDist = Infinity;
+          for (let i = 0; i < activePath.length; i += sampleStep) {
+            const d = haversineMeters(current, activePath[i]);
+            if (d < minDist) minDist = d;
+          }
+          if (minDist > 450 && haversineMeters(current, destPin) > 250) {
+            lastRerouteAtRef.current = Date.now();
+            setOriginInput('Huidige GPS-locatie');
+            setActiveOrigin(current);
+            setOriginPin(current);
+            setNavStepIdx(0);
+            setComputeNonce((n) => n + 1);
+            speakNavInstruction('Route wordt opnieuw berekend');
           }
         }
       },
-      () => {
-        // Silent fallback: user can still step manually in cab view
+      (err) => {
+        if (err.code === 1) {
+          setGpsError(
+            'Locatietoegang geweigerd in browser — sta locatie toe voor live GPS-tracking.'
+          );
+        } else {
+          setGpsError(
+            'Geen actief GPS-signaal gevonden (controleer locatie-instellingen).'
+          );
+        }
       },
-      { enableHighAccuracy: true, maximumAge: 2500, timeout: 10000 }
+      { enableHighAccuracy: true, maximumAge: 2000, timeout: 10000 }
     );
 
     return () => {
       navigator.geolocation.clearWatch(watchId);
     };
-  }, [isNavigating, cachedRoute, navStepIdx]);
+  }, [
+    isNavigating,
+    gpsTrackingEnabled,
+    useLiveGpsOrigin,
+    activeCountry,
+    cachedRoute,
+    navStepIdx,
+    liveRoutePath,
+    destPin,
+    speakNavInstruction,
+  ]);
 
+  // Handle external navigation requests from Parking / Ferry / Customer Docks
   useEffect(() => {
     if (externalDestination) {
-      setSelectedPresetId('custom');
+      userManuallyStoppedNavRef.current = false;
+      setGpsTrackingEnabled(true);
+      if (useLiveGpsOrigin && liveGpsPos) {
+        setOriginInput(LIVE_GPS_ORIGIN_LABEL);
+        setActiveOrigin(liveGpsPos);
+        setOriginPin(liveGpsPos);
+      }
       setDestInput(externalDestination.label);
       setActiveDest(externalDestination.coords ?? externalDestination.label);
       if (externalDestination.coords) {
@@ -554,97 +1189,101 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
       }
       const detected = detectCountryFromAddress(externalDestination.label);
       if (detected) onSelectCountry(detected);
+      setNavStepIdx(0);
       setComputeNonce((n) => n + 1);
       onClearExternalDestination?.();
     }
-  }, [externalDestination, onClearExternalDestination, onSelectCountry]);
-
-  const handleSelectPreset = (presetId: string) => {
-    const preset = ROUTE_PRESETS.find((p) => p.id === presetId);
-    if (!preset) return;
-    setSelectedPresetId(preset.id);
-    setOriginInput(preset.origin);
-    setDestInput(preset.destination);
-    setActiveOrigin(preset.origin);
-    setActiveDest(preset.destination);
-    setOriginPin(preset.originCoords);
-    setDestPin(preset.destinationCoords);
-    setShowOriginSuggest(false);
-    setShowDestSuggest(false);
-    const detected = detectCountryFromAddress(preset.origin);
-    if (detected) onSelectCountry(detected);
-    setComputeNonce((n) => n + 1);
-  };
+  }, [
+    externalDestination,
+    onClearExternalDestination,
+    onSelectCountry,
+    useLiveGpsOrigin,
+    liveGpsPos,
+  ]);
 
   const handleUseGpsOrigin = () => {
-    if (!navigator.geolocation) return;
+    if (!navigator.geolocation) {
+      setGpsError('Dit apparaat ondersteunt geen GPS-locatie.');
+      return;
+    }
+    userManuallyStoppedNavRef.current = false;
+    appliedInitialGpsOriginRef.current = false;
+    setUseLiveGpsOrigin(true);
+    setGpsTrackingEnabled(true);
     navigator.geolocation.getCurrentPosition(
       (pos) => {
         const coords = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
         };
-        setOriginInput('Huidige GPS-locatie');
+        appliedInitialGpsOriginRef.current = true;
+        setLiveGpsPos(coords);
+        setOriginInput(LIVE_GPS_ORIGIN_LABEL);
         setActiveOrigin(coords);
         setOriginPin(coords);
-        setSelectedPresetId('custom');
+        setNavStepIdx(0);
         setComputeNonce((n) => n + 1);
       },
       () => {
-        setRouteError(
-          'GPS-locatie kon niet worden opgehaald. Vul een vertrekplaats in.'
+        setGpsError(
+          'GPS-locatie kon niet worden opgehaald. Vul handmatig een vertrekplaats in.'
         );
       },
       { enableHighAccuracy: true, timeout: 8000 }
     );
   };
 
-  const handlePickSuggestion = useCallback(
-    async (
-      suggestion: google.maps.places.AutocompleteSuggestion,
-      target: 'origin' | 'destination'
-    ) => {
-      if (!placesLib || !suggestion.placePrediction) return;
-      const label = suggestion.placePrediction.text.text;
-      const place = suggestion.placePrediction.toPlace();
-      try {
-        await place.fetchFields({ fields: ['location', 'formattedAddress'] });
-        const loc = place.location;
-        const coords = loc ? { lat: loc.lat(), lng: loc.lng() } : null;
-        if (target === 'origin') {
-          setOriginInput(label);
-          setActiveOrigin(coords ?? label);
-          if (coords) setOriginPin(coords);
-          setShowOriginSuggest(false);
-          originAutocomplete.resetSession();
-          const detected = detectCountryFromAddress(label);
-          if (detected) onSelectCountry(detected);
-        } else {
-          setDestInput(label);
-          setActiveDest(coords ?? label);
-          if (coords) setDestPin(coords);
-          setShowDestSuggest(false);
-          destAutocomplete.resetSession();
-        }
-        setSelectedPresetId('custom');
-      } catch (err) {
-        checkAndNotifyMapsQuotaError(err);
-      }
-    },
-    [placesLib, originAutocomplete, destAutocomplete, onSelectCountry]
-  );
+  const handlePickSuggestion = (
+    suggestion: AddressSuggestion,
+    target: 'origin' | 'destination'
+  ) => {
+    const coords = { lat: suggestion.lat, lng: suggestion.lng };
+    userManuallyStoppedNavRef.current = false;
+    if (target === 'origin') {
+      setUseLiveGpsOrigin(false);
+      setOriginInput(suggestion.label);
+      setActiveOrigin(coords);
+      setOriginPin(coords);
+      setShowOriginSuggest(false);
+      setOriginSuggestions([]);
+      const detected = detectCountryFromAddress(suggestion.label);
+      if (detected) onSelectCountry(detected);
+    } else {
+      setDestInput(suggestion.label);
+      setActiveDest(coords);
+      setDestPin(coords);
+      setShowDestSuggest(false);
+      setDestSuggestions([]);
+    }
+    setNavStepIdx(0);
+    setComputeNonce((n) => n + 1);
+  };
 
   const handleSubmitRoute = (e: React.FormEvent) => {
     e.preventDefault();
     if (!originInput.trim() || !destInput.trim()) return;
     setShowOriginSuggest(false);
     setShowDestSuggest(false);
-    if (originInput !== 'Huidige GPS-locatie') {
-      setActiveOrigin(originInput.trim());
-      const detected = detectCountryFromAddress(originInput);
+    userManuallyStoppedNavRef.current = false;
+
+    const originTrim = originInput.trim();
+    const destTrim = destInput.trim();
+
+    if (originTrim !== LIVE_GPS_ORIGIN_LABEL) {
+      setUseLiveGpsOrigin(false);
+      const detected = detectCountryFromAddress(originTrim);
       if (detected) onSelectCountry(detected);
+      setActiveOrigin(originTrim);
+    } else {
+      setUseLiveGpsOrigin(true);
+      setGpsTrackingEnabled(true);
+      if (liveGpsPos) {
+        setActiveOrigin(liveGpsPos);
+        setOriginPin(liveGpsPos);
+      }
     }
-    setActiveDest(destInput.trim());
+
+    setActiveDest(destTrim);
     setNavStepIdx(0);
     setComputeNonce((n) => n + 1);
   };
@@ -664,8 +1303,10 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
   };
 
   const handleStartNavigation = () => {
+    userManuallyStoppedNavRef.current = false;
     setNavStepIdx(0);
     lastSpokenStepRef.current = -1;
+    setGpsTrackingEnabled(true);
     setIsNavigating(true);
     if (cachedRoute?.steps[0]) {
       speakNavInstruction(
@@ -675,22 +1316,166 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
   };
 
   const handleStopNavigation = () => {
+    userManuallyStoppedNavRef.current = true;
     setIsNavigating(false);
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
+    setDistToTurnMeters(null);
+    try {
+      if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        window.speechSynthesis.cancel();
+      }
+    } catch {
+      // ignore speech synthesis errors
     }
   };
 
-  const activePreset = ROUTE_PRESETS.find((p) => p.id === selectedPresetId);
+  const effectiveWindowSeconds = Math.min(
+    remainingDriveSeconds,
+    remainingDailySeconds
+  );
   const remainingHoursLabel = `${Math.floor(
     remainingDriveSeconds / 3600
   )}u ${Math.floor((remainingDriveSeconds % 3600) / 60)
     .toString()
     .padStart(2, '0')}m`;
 
+  const detectedOriginCountry =
+    detectCountryFromAddress(originInput) ?? activeCountry;
+  const detectedDestCountry =
+    detectCountryFromAddress(destInput) ?? activeCountry;
+
+  const originBan = useMemo(
+    () => getDrivingBanStatus(detectedOriginCountry),
+    [detectedOriginCountry]
+  );
+  const destBan = useMemo(
+    () => getDrivingBanStatus(detectedDestCountry),
+    [detectedDestCountry]
+  );
+
+  // Live remaining distance & ETA while navigating
+  const liveRemainingMetrics = useMemo(() => {
+    if (!isNavigating || !cachedRoute) return null;
+    const steps = cachedRoute.steps;
+    let remainingMeters = 0;
+
+    if (steps.length > 0 && navStepIdx < steps.length) {
+      const currentDist =
+        distToTurnMeters ?? steps[navStepIdx]?.distanceMeters ?? 0;
+      const tailDist = steps
+        .slice(navStepIdx + 1)
+        .reduce((acc, s) => acc + (s.distanceMeters ?? 0), 0);
+      remainingMeters = currentDist + tailDist;
+    } else if (liveGpsPos) {
+      remainingMeters = haversineMeters(liveGpsPos, destPin) * 1.15;
+    } else {
+      remainingMeters = cachedRoute.distanceKm * 1000;
+    }
+
+    const remainingKm = Math.max(0, Math.round(remainingMeters / 1000));
+    const refSpeed =
+      liveSpeedKmh && liveSpeedKmh > 25
+        ? Math.min(90, Math.round((liveSpeedKmh + truckRouteSettings.cruiseSpeedKmh) / 2))
+        : truckRouteSettings.cruiseSpeedKmh;
+    const remainingMinutes = Math.max(
+      1,
+      Math.round((remainingKm / Math.max(30, refSpeed)) * 60)
+    );
+    const etaDate = new Date(Date.now() + remainingMinutes * 60_000);
+    const etaClock = etaDate.toLocaleTimeString('nl-NL', {
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+
+    return { remainingKm, remainingMinutes, etaClock };
+  }, [
+    isNavigating,
+    cachedRoute,
+    navStepIdx,
+    distToTurnMeters,
+    liveGpsPos,
+    destPin,
+    liveSpeedKmh,
+    truckRouteSettings.cruiseSpeedKmh,
+  ]);
+
+  // Corridor Rest Stops matched accurately against the actual route polyline when available
+  const corridorRestStops = useMemo(() => {
+    const startPt = liveGpsPos ?? originPin;
+    const activePath =
+      liveRoutePath.length > 2 ? liveRoutePath : cachedRoute?.path ?? [];
+    const directKm = Math.max(
+      1,
+      (haversineMeters(startPt, destPin) / 1000) * 1.16
+    );
+    const maxWindowMinutes = Math.round(effectiveWindowSeconds / 60);
+
+    const sampledPath =
+      activePath.length > 2 ? downsamplePath(activePath, 90) : [];
+
+    const candidates = OFFLINE_TRUCK_PARKING_STOPS.map((stop) => {
+      const distFromStartKm = Math.round(
+        (haversineMeters(startPt, stop) / 1000) * 1.16
+      );
+      const distToDestKm = Math.round(
+        (haversineMeters(stop, destPin) / 1000) * 1.16
+      );
+
+      let minCorridorKm = Math.round(
+        distFromStartKm + distToDestKm - directKm
+      );
+      if (sampledPath.length > 2) {
+        let minMeters = Infinity;
+        for (const pt of sampledPath) {
+          const d = haversineMeters(pt, stop);
+          if (d < minMeters) minMeters = d;
+        }
+        minCorridorKm = Math.round(minMeters / 1000);
+      }
+
+      const driveMinutes = Math.max(
+        5,
+        Math.round((distFromStartKm / truckRouteSettings.cruiseSpeedKmh) * 60)
+      );
+      const marginMinutes = maxWindowMinutes - driveMinutes;
+
+      return {
+        stop,
+        distFromStartKm,
+        corridorOffsetKm: minCorridorKm,
+        driveMinutes,
+        marginMinutes,
+      };
+    })
+      .filter((c) => {
+        if (c.distFromStartKm < 10) return false;
+        if (sampledPath.length > 2) {
+          return c.corridorOffsetKm <= 22;
+        }
+        return c.corridorOffsetKm <= Math.max(95, directKm * 0.35);
+      })
+      .sort((a, b) => {
+        const aReach = a.marginMinutes >= 0;
+        const bReach = b.marginMinutes >= 0;
+        if (aReach && !bReach) return -1;
+        if (!aReach && bReach) return 1;
+        if (aReach && bReach) return a.marginMinutes - b.marginMinutes;
+        return b.marginMinutes - a.marginMinutes;
+      });
+
+    return candidates.slice(0, 6);
+  }, [
+    liveGpsPos,
+    originPin,
+    destPin,
+    liveRoutePath,
+    cachedRoute?.path,
+    effectiveWindowSeconds,
+    truckRouteSettings.cruiseSpeedKmh,
+  ]);
+
   const activeStep = cachedRoute?.steps[navStepIdx];
-  const cameraFocus =
-    liveGpsPos ?? activeStep?.startLatLng ?? originPin;
+  const activeRoutePolyline =
+    liveRoutePath.length > 1 ? liveRoutePath : cachedRoute?.path ?? [];
 
   const externalMapsUrl = `https://www.google.com/maps/dir/?api=1&origin=${encodeURIComponent(
     typeof activeOrigin === 'string'
@@ -709,7 +1494,7 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h1 className="text-xl sm:text-2xl font-bold text-slate-900 dark:text-white tracking-tight">
-              Ingebouwde Vrachtwagen & ADR Navigatie
+              Vrachtwagennavigatie · Nationaal & Internationaal
             </h1>
             <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-400 mt-0.5">
               {truckProfile.plateNumber} · {truckProfile.heightMeters.toFixed(2)}m hoog · {truckProfile.weightTons}t · {truckProfile.lengthMeters}m · {truckRouteSettings.cruiseSpeedKmh} km/u
@@ -720,8 +1505,27 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => {
+                setGpsTrackingEnabled((v) => {
+                  const next = !v;
+                  if (next) userManuallyStoppedNavRef.current = false;
+                  return next;
+                });
+              }}
+              className={`min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border flex items-center gap-1.5 ${
+                gpsTrackingEnabled || isNavigating
+                  ? 'bg-sky-500 text-white border-sky-500'
+                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+              }`}
+            >
+              <LocateFixed className="w-3.5 h-3.5 shrink-0" />
+              <span>{gpsTrackingEnabled || isNavigating ? 'Live GPS: Aan' : 'Live GPS'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() =>
-                setMapMode((m) => (m === 'offline' ? 'auto' : 'offline'))
+                setMapMode((m) => (m === 'offline' ? 'osm' : 'offline'))
               }
               className={`min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border flex items-center gap-1.5 ${
                 useOfflineMap
@@ -731,25 +1535,13 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
             >
               <MapIcon className="w-3.5 h-3.5 shrink-0" />
               <span>
-                {useOfflineMap ? 'Offline Kaart (0 MB)' : 'Google Maps Kaart'}
+                {useOfflineMap ? 'Offline Kaart (0 MB)' : 'Live Wegenkaart (OSM)'}
               </span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowTraffic((v) => !v)}
-              className={`min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
-                showTraffic
-                  ? 'bg-amber-500 text-slate-950 border-amber-500'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
-              }`}
-            >
-              {showTraffic ? 'Verkeer: Aan' : 'Verkeer: Uit'}
             </button>
           </div>
         </div>
 
-        {/* Active Country Sync Bar -> links directly to Radio, Tolk, Checklist */}
+        {/* Active Country Sync Bar -> links directly to Radio, Documenten, Cabine */}
         <div className="rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700/70 p-3 flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex flex-wrap items-center gap-1.5">
             <span className="text-xs font-semibold text-slate-600 dark:text-slate-300 mr-1">
@@ -773,14 +1565,22 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
 
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <span className="text-slate-500 dark:text-slate-400">
-              Direct openen voor {activeCountry}:
+              Snel openen ({activeCountry}):
             </span>
             <button
               type="button"
-              onClick={() => onQuickSwitchTab('translator')}
+              onClick={() => onQuickSwitchTab('radio')}
               className="font-semibold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
             >
-              Tolk
+              Radiozenders
+            </button>
+            <span aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => onQuickSwitchTab('documents')}
+              className="font-semibold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
+            >
+              Vrachtbrieven
             </button>
             <span aria-hidden="true">·</span>
             <button
@@ -788,27 +1588,9 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
               onClick={() => onQuickSwitchTab('cab')}
               className="font-semibold text-amber-700 dark:text-amber-400 hover:underline cursor-pointer"
             >
-              Checklist & Radio
+              Rijtijden & Checklist
             </button>
           </div>
-        </div>
-
-        {/* Preset Corridor Buttons */}
-        <div className="flex gap-2 overflow-x-auto pb-1 -mx-1 px-1">
-          {ROUTE_PRESETS.map((preset) => (
-            <button
-              key={preset.id}
-              type="button"
-              onClick={() => handleSelectPreset(preset.id)}
-              className={`min-h-[42px] px-3.5 py-2 rounded-xl text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer border ${
-                selectedPresetId === preset.id
-                  ? 'bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 border-slate-900 dark:border-amber-500'
-                  : 'bg-slate-50 dark:bg-slate-800/70 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800'
-              }`}
-            >
-              {preset.label}
-            </button>
-          ))}
         </div>
 
         {/* Custom Route Input Form */}
@@ -822,14 +1604,18 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
                 type="text"
                 value={originInput}
                 onFocus={() => setShowOriginSuggest(true)}
+                onBlur={() => {
+                  window.setTimeout(() => setShowOriginSuggest(false), 180);
+                }}
                 onChange={(e) => {
                   const val = e.target.value;
                   setOriginInput(val);
+                  setUseLiveGpsOrigin(val.trim() === LIVE_GPS_ORIGIN_LABEL);
                   setShowOriginSuggest(true);
                   const detected = detectCountryFromAddress(val);
                   if (detected) onSelectCountry(detected);
                 }}
-                placeholder="Beginadres of land (bijv. Antwerpen, Venlo, Hamburg)"
+                placeholder="Beginadres of plaats (bijv. Antwerpen, Venlo, Hamburg)"
                 className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500"
               />
               <button
@@ -842,23 +1628,19 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
               </button>
             </div>
 
-            {showOriginSuggest && originAutocomplete.suggestions.length > 0 && (
-              <ul className="absolute left-0 right-0 top-12 z-30 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg divide-y divide-slate-100 dark:divide-slate-800 max-h-56 overflow-y-auto">
-                {originAutocomplete.suggestions.map((s) => {
-                  const pred = s.placePrediction;
-                  if (!pred) return null;
-                  return (
-                    <li key={pred.placeId}>
-                      <button
-                        type="button"
-                        onClick={() => void handlePickSuggestion(s, 'origin')}
-                        className="w-full text-left px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                      >
-                        {pred.text.text}
-                      </button>
-                    </li>
-                  );
-                })}
+            {showOriginSuggest && originSuggestions.length > 0 && (
+              <ul className="absolute left-0 right-0 top-12 z-[500] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg divide-y divide-slate-100 dark:divide-slate-800 max-h-56 overflow-y-auto">
+                {originSuggestions.map((s, idx) => (
+                  <li key={`${s.lat}-${s.lng}-${idx}`}>
+                    <button
+                      type="button"
+                      onMouseDown={() => handlePickSuggestion(s, 'origin')}
+                      className="w-full text-left px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      {s.label}
+                    </button>
+                  </li>
+                ))}
               </ul>
             )}
           </div>
@@ -868,46 +1650,53 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
               type="text"
               value={destInput}
               onFocus={() => setShowDestSuggest(true)}
+              onBlur={() => {
+                window.setTimeout(() => setShowDestSuggest(false), 180);
+              }}
               onChange={(e) => {
                 setDestInput(e.target.value);
                 setShowDestSuggest(true);
               }}
-              placeholder="Bestemming wereldwijd (bijv. Trelleborg, Kopenhagen, Oslo)"
+              placeholder="Bestemming wereldwijd (bijv. Trelleborg, Hamburg, Oslo)"
               className="w-full min-h-[44px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 px-3.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-amber-500"
             />
 
-            {showDestSuggest && destAutocomplete.suggestions.length > 0 && (
-              <ul className="absolute left-0 right-0 top-12 z-30 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg divide-y divide-slate-100 dark:divide-slate-800 max-h-56 overflow-y-auto">
-                {destAutocomplete.suggestions.map((s) => {
-                  const pred = s.placePrediction;
-                  if (!pred) return null;
-                  return (
-                    <li key={pred.placeId}>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handlePickSuggestion(s, 'destination')
-                        }
-                        className="w-full text-left px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-                      >
-                        {pred.text.text}
-                      </button>
-                    </li>
-                  );
-                })}
+            {showDestSuggest && destSuggestions.length > 0 && (
+              <ul className="absolute left-0 right-0 top-12 z-[500] rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-lg divide-y divide-slate-100 dark:divide-slate-800 max-h-56 overflow-y-auto">
+                {destSuggestions.map((s, idx) => (
+                  <li key={`${s.lat}-${s.lng}-${idx}`}>
+                    <button
+                      type="button"
+                      onMouseDown={() => handlePickSuggestion(s, 'destination')}
+                      className="w-full text-left px-3.5 py-2.5 text-sm text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                    >
+                      {s.label}
+                    </button>
+                  </li>
+                ))}
               </ul>
             )}
           </div>
 
           <button
             type="submit"
-            disabled={!isOnline}
+            disabled={!isOnline || isLoadingRoute}
             className="lg:col-span-2 min-h-[44px] rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 font-semibold text-sm px-4 flex items-center justify-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <Navigation className="w-4 h-4 shrink-0" />
+            {isLoadingRoute ? (
+              <RefreshCw className="w-4 h-4 shrink-0 animate-spin" />
+            ) : (
+              <Navigation className="w-4 h-4 shrink-0" />
+            )}
             <span>Bereken route</span>
           </button>
         </form>
+
+        {gpsError && (
+          <div className="rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-3 py-2 text-xs text-amber-900 dark:text-amber-200">
+            {gpsError}
+          </div>
+        )}
 
         {/* Pre-Departure ADR Cargo & Route Settings */}
         <div className="pt-3 border-t border-slate-100 dark:border-slate-800 grid grid-cols-1 lg:grid-cols-12 gap-3 items-center">
@@ -1035,129 +1824,133 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
           </div>
         </div>
 
-        {/* ADR Bypass Advisory */}
-        {isAdrActive && (
-          <div className="rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 p-3 text-xs text-purple-950 dark:text-purple-200 space-y-1">
-            <div className="font-bold flex items-center gap-1.5">
-              <Flame className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0" />
-              <span>
-                ADR-Route actief ({activeAdrSpec.shortLabel} · Tunnel Cat{' '}
-                {truckProfile.adrCargo.tunnelCode}) — route aangepast om tunnelrestricties te vermijden:
-              </span>
+        {/* Route-Specific ADR Tunnel Advisory (only shown for tunnels along current route) */}
+        {isAdrActive && (() => {
+          const routeSpecificNotes =
+            cachedRoute?.adrBypassNotes ??
+            getRelevantAdrTunnelsForPath(
+              activeRoutePolyline,
+              truckProfile.adrCargo.tunnelCode,
+              false,
+              false
+            );
+          return (
+            <div className="rounded-xl bg-purple-50 dark:bg-purple-950/40 border border-purple-200 dark:border-purple-800 p-3 text-xs text-purple-950 dark:text-purple-200 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold flex items-center gap-1.5">
+                  <Flame className="w-4 h-4 text-purple-600 dark:text-purple-400 shrink-0" />
+                  <span>
+                    ADR actief ({activeAdrSpec.shortLabel} · Tunnel Cat{' '}
+                    {truckProfile.adrCargo.tunnelCode})
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleChangeAdrClass('none')}
+                  className="px-2.5 py-1 rounded-lg bg-purple-200/70 dark:bg-purple-900/60 hover:bg-purple-300 dark:hover:bg-purple-800 text-[11px] font-semibold cursor-pointer"
+                >
+                  ADR uitzetten
+                </button>
+              </div>
+              {routeSpecificNotes.length > 0 ? (
+                <ul className="list-disc pl-5 space-y-0.5 text-purple-900 dark:text-purple-300">
+                  {routeSpecificNotes.map((n, idx) => (
+                    <li key={idx}>{n}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p className="text-purple-900 dark:text-purple-300">
+                  Geen beperkte ADR-tunnels langs deze huidige route gevonden.
+                </p>
+              )}
             </div>
-            <ul className="list-disc pl-5 space-y-0.5 text-purple-900 dark:text-purple-300">
-              {activeAdrSpec.bypassNotes.map((n, idx) => (
-                <li key={idx}>{n}</li>
-              ))}
-            </ul>
-          </div>
-        )}
+          );
+        })()}
 
-        {activePreset?.ferryNote && (
-          <p className="text-xs text-amber-700 dark:text-amber-300">
-            Veerboot-aansluiting: {activePreset.ferryNote}
-          </p>
-        )}
+        {/* Route Driving Ban & Holiday Status */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+          {[
+            { label: `Vertrek (${detectedOriginCountry})`, status: originBan },
+            ...(detectedDestCountry !== detectedOriginCountry
+              ? [{ label: `Bestemming (${detectedDestCountry})`, status: destBan }]
+              : []),
+          ].map((item) => (
+            <div
+              key={item.label}
+              className={`rounded-xl border px-3 py-2.5 text-xs flex items-start gap-2 ${
+                item.status.level === 'ban'
+                  ? 'bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-800 text-red-900 dark:text-red-200'
+                  : item.status.level === 'advisory'
+                  ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200'
+                  : 'bg-emerald-50 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+              }`}
+            >
+              {item.status.level === 'clear' ? (
+                <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+              ) : (
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+              )}
+              <div>
+                <div className="font-bold">
+                  {item.label}: {item.status.title}
+                </div>
+                <div className="opacity-90 mt-0.5">{item.status.summary}</div>
+              </div>
+            </div>
+          ))}
+        </div>
       </div>
 
-      {/* Main Split: Interactive Map + Built-in Navigation HUD & Telemetry */}
+      {/* Main Split: Live Interactive Leaflet GPS Map + Built-in Navigation HUD & Telemetry */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
-        <div className="lg:col-span-8 rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-200 dark:bg-slate-900 relative min-h-[400px] h-[56vh] lg:h-[600px]">
+        <div className="lg:col-span-8 rounded-2xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-200 dark:bg-slate-900 relative min-h-[420px] h-[58vh] lg:h-[620px]">
           {!useOfflineMap ? (
-            <GoogleMap
-              key={isDark ? 'map-dark' : 'map-light'}
-              mapId="DEMO_MAP_ID"
-              colorScheme={isDark ? 'DARK' : 'LIGHT'}
-              defaultCenter={{ lat: 53.5, lng: 9.8 }}
-              defaultZoom={6}
-              gestureHandling="greedy"
-              disableDefaultUI={false}
-              streetViewControl={false}
-              mapTypeControl={false}
-              internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
-              style={{ width: '100%', height: '100%' }}
-            >
-              <TrafficOverlay enabled={showTraffic} />
-              <NavigationCameraController
-                isNavigating={isNavigating}
-                focusCoord={cameraFocus}
-              />
-              <RouteComputeLayer
-                origin={activeOrigin}
-                destination={activeDest}
-                originCoordsHint={originPin}
-                destCoordsHint={destPin}
-                truckProfile={truckProfile}
-                truckRouteSettings={truckRouteSettings}
-                computeNonce={computeNonce}
-                onRouteComputed={onSaveCachedRoute}
-                onLoadingChange={setIsLoadingRoute}
-                onErrorChange={setRouteError}
-              />
-              {OFFLINE_TRUCK_PARKING_STOPS.map((stop) => (
-                <AdvancedMarker
-                  key={stop.id}
-                  position={{ lat: stop.lat, lng: stop.lng }}
-                  title={`${stop.name} (${stop.highway} · ${stop.truckSpaces} LKW)`}
-                  onClick={() => {
-                    setSelectedPresetId('custom');
-                    setDestInput(stop.name);
-                    setActiveDest({ lat: stop.lat, lng: stop.lng });
-                    setDestPin({ lat: stop.lat, lng: stop.lng });
-                    setComputeNonce((n) => n + 1);
-                  }}
-                >
-                  <Pin
-                    background={
-                      stop.trafficStatus === 'file'
-                        ? '#EF4444'
-                        : stop.trafficStatus === 'druk'
-                        ? '#F97316'
-                        : '#10B981'
-                    }
-                    borderColor="#090D16"
-                    glyphColor="#090D16"
-                    scale={0.75}
-                  />
-                </AdvancedMarker>
-              ))}
-              {liveGpsPos && (
-                <AdvancedMarker position={liveGpsPos} title="Mijn vrachtwagen">
-                  <Pin
-                    background="#38BDF8"
-                    borderColor="#090D16"
-                    glyphColor="#090D16"
-                    scale={1.15}
-                  />
-                </AdvancedMarker>
-              )}
-              <AdvancedMarker position={originPin} title="Vertrek">
-                <Pin
-                  background="#0F172A"
-                  borderColor="#F59E0B"
-                  glyphColor="#F59E0B"
-                />
-              </AdvancedMarker>
-              <AdvancedMarker position={destPin} title="Bestemming">
-                <Pin
-                  background="#F59E0B"
-                  borderColor="#0F172A"
-                  glyphColor="#0F172A"
-                />
-              </AdvancedMarker>
-            </GoogleMap>
+            <LiveLeafletRouteMap
+              isDark={isDark}
+              originPin={originPin}
+              destPin={destPin}
+              originLabel={originInput}
+              destLabel={destInput}
+              routePath={activeRoutePolyline}
+              isAdrActive={isAdrActive}
+              isNavigating={isNavigating}
+              liveGpsPos={liveGpsPos}
+              liveHeadingDeg={liveHeadingDeg}
+              activeStepCoord={activeStep?.startLatLng}
+              parkingStops={OFFLINE_TRUCK_PARKING_STOPS}
+              onSelectParkingStop={(stop) => {
+                userManuallyStoppedNavRef.current = false;
+                setGpsTrackingEnabled(true);
+                if (useLiveGpsOrigin && liveGpsPos) {
+                  setOriginInput(LIVE_GPS_ORIGIN_LABEL);
+                  setActiveOrigin(liveGpsPos);
+                  setOriginPin(liveGpsPos);
+                }
+                setDestInput(stop.name);
+                setActiveDest({ lat: stop.lat, lng: stop.lng });
+                setDestPin({ lat: stop.lat, lng: stop.lng });
+                setNavStepIdx(0);
+                setComputeNonce((n) => n + 1);
+              }}
+            />
           ) : (
             <OfflineCorridorMap
               isDark={isDark}
               isAdrActive={isAdrActive}
               savedStops={savedStops}
               onNavigateToStop={(label, coords) => {
-                setSelectedPresetId('custom');
+                userManuallyStoppedNavRef.current = false;
+                setGpsTrackingEnabled(true);
+                if (useLiveGpsOrigin && liveGpsPos) {
+                  setOriginInput(LIVE_GPS_ORIGIN_LABEL);
+                  setActiveOrigin(liveGpsPos);
+                  setOriginPin(liveGpsPos);
+                }
                 setDestInput(label);
                 setActiveDest(coords);
                 setDestPin(coords);
                 if (isOnline) {
-                  setMapMode('auto');
+                  setMapMode('osm');
                   setComputeNonce((n) => n + 1);
                 }
               }}
@@ -1165,98 +1958,166 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
           )}
 
           {/* Built-in Turn-by-Turn Cab Navigation HUD Overlay */}
-          {isNavigating && cachedRoute && cachedRoute.steps.length > 0 && (
-            <div className="absolute top-3 left-3 right-3 z-20 rounded-2xl bg-slate-950/95 text-white border border-amber-500/60 p-3.5 sm:p-4 shadow-2xl space-y-2.5">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="text-[11px] font-mono text-amber-400 flex flex-wrap items-center gap-2">
-                    <span>
-                      STAP {navStepIdx + 1} / {cachedRoute.steps.length}
-                    </span>
-                    <span>·</span>
-                    <span>
-                      {distToTurnMeters !== null
-                        ? `${
-                            distToTurnMeters > 1000
-                              ? `${(distToTurnMeters / 1000).toFixed(1)} km`
-                              : `${distToTurnMeters} m`
-                          } tot punt`
-                        : activeStep?.distanceText}
-                    </span>
-                    {liveSpeedKmh !== null && (
-                      <>
+          {isNavigating && cachedRoute && cachedRoute.steps.length > 0 && (() => {
+            const truckMax = getTruckSpeedLimitForCountry(activeCountry);
+            const speedNow = liveSpeedKmh;
+            const isOverLimit = speedNow !== null && speedNow > truckMax + 5;
+            const nextStep = cachedRoute.steps[navStepIdx + 1];
+
+            return (
+              <div className="absolute top-3 left-3 right-3 z-[450] rounded-2xl bg-slate-950/95 text-white border border-amber-500/60 p-3.5 sm:p-4 shadow-2xl space-y-2.5">
+                <div className="flex items-start justify-between gap-3">
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div className="w-11 h-11 rounded-xl bg-slate-900 border border-slate-700 flex items-center justify-center shrink-0 mt-0.5">
+                      {renderManeuverIcon(
+                        activeStep?.instruction ?? '',
+                        activeStep?.maneuver
+                      )}
+                    </div>
+
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-mono text-amber-400 flex flex-wrap items-center gap-2">
+                        <span>
+                          STAP {navStepIdx + 1} / {cachedRoute.steps.length}
+                        </span>
                         <span>·</span>
-                        <span>{liveSpeedKmh} km/u</span>
-                      </>
-                    )}
+                        <span>
+                          {distToTurnMeters !== null
+                            ? `${
+                                distToTurnMeters > 1000
+                                  ? `${(distToTurnMeters / 1000).toFixed(1)} km`
+                                  : `${distToTurnMeters} m`
+                              } tot punt`
+                            : activeStep?.distanceText}
+                        </span>
+                        {gpsAccuracyMeters !== null && (
+                          <>
+                            <span>·</span>
+                            <span className="text-sky-400">
+                              GPS ±{gpsAccuracyMeters}m
+                            </span>
+                          </>
+                        )}
+                        {liveRemainingMetrics && (
+                          <>
+                            <span>·</span>
+                            <span className="text-emerald-400">
+                              Nog {liveRemainingMetrics.remainingKm} km (ETA{' '}
+                              {liveRemainingMetrics.etaClock})
+                            </span>
+                          </>
+                        )}
+                      </div>
+                      <div className="text-base sm:text-lg font-bold leading-snug mt-0.5">
+                        {activeStep?.instruction}
+                      </div>
+                      {nextStep && (
+                        <div className="text-xs text-slate-400 mt-0.5 truncate">
+                          Daarna ({nextStep.distanceText}): {nextStep.instruction}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-base sm:text-lg font-bold leading-snug mt-0.5">
-                    {activeStep?.instruction}
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {/* Live GPS Speedometer & Truck Limit */}
+                    <div
+                      className={`min-h-[40px] px-2.5 rounded-xl border flex items-center gap-1.5 font-mono tabular-nums ${
+                        isOverLimit
+                          ? 'bg-red-600/25 border-red-500 text-red-300'
+                          : 'bg-slate-900 border-slate-700 text-white'
+                      }`}
+                      title={`Truck limiet ${activeCountry}: ${truckMax} km/u`}
+                    >
+                      <Gauge className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                      <span className="text-sm font-bold">
+                        {speedNow !== null ? `${speedNow}` : '--'}
+                      </span>
+                      <span className="text-[10px] text-slate-400">
+                        /{truckMax} km/u
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVoiceGuidance((v) => {
+                          const next = !v;
+                          if (!next && 'speechSynthesis' in window) {
+                            window.speechSynthesis.cancel();
+                          } else if (next && activeStep) {
+                            speakNavInstruction(activeStep.instruction);
+                          }
+                          return next;
+                        });
+                      }}
+                      className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 flex items-center justify-center cursor-pointer"
+                      title={
+                        voiceGuidance
+                          ? 'Spraakbegeleiding aan'
+                          : 'Spraakbegeleiding uit'
+                      }
+                    >
+                      {voiceGuidance ? (
+                        <Volume2 className="w-4 h-4 text-amber-400" />
+                      ) : (
+                        <VolumeX className="w-4 h-4 text-slate-400" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleStopNavigation}
+                      className="min-h-[40px] px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    >
+                      <Square className="w-3.5 h-3.5" />
+                      <span>Stop</span>
+                    </button>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800 text-xs">
                   <button
                     type="button"
-                    onClick={() => setVoiceGuidance((v) => !v)}
-                    className="min-h-[40px] min-w-[40px] rounded-xl bg-slate-800 hover:bg-slate-700 flex items-center justify-center cursor-pointer"
-                    title={
-                      voiceGuidance
-                        ? 'Spraakbegeleiding aan'
-                        : 'Spraakbegeleiding uit'
-                    }
+                    disabled={navStepIdx === 0}
+                    onClick={() => setNavStepIdx((i) => Math.max(0, i - 1))}
+                    className="min-h-[36px] px-3 rounded-lg bg-slate-800 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
                   >
-                    {voiceGuidance ? (
-                      <Volume2 className="w-4 h-4 text-amber-400" />
+                    <ChevronLeft className="w-4 h-4" />
+                    <span>Vorige</span>
+                  </button>
+                  <span className="font-mono text-slate-300 tabular-nums text-center">
+                    {liveGpsPos ? 'Live GPS' : 'Wacht op GPS'} ·{' '}
+                    {tachoStatus === 'driving' ? (
+                      <span className="text-emerald-400 font-semibold">Rijtijd loopt</span>
+                    ) : autoStartTachoOnMotion ? (
+                      'Start bij beweging'
                     ) : (
-                      <VolumeX className="w-4 h-4 text-slate-400" />
-                    )}
-                  </button>
+                      'Rijtijd gepauzeerd'
+                    )}{' '}
+                    · Pauze over {remainingHoursLabel}
+                  </span>
                   <button
                     type="button"
-                    onClick={handleStopNavigation}
-                    className="min-h-[40px] px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-bold flex items-center gap-1 cursor-pointer"
+                    disabled={navStepIdx >= cachedRoute.steps.length - 1}
+                    onClick={() =>
+                      setNavStepIdx((i) =>
+                        Math.min(cachedRoute.steps.length - 1, i + 1)
+                      )
+                    }
+                    className="min-h-[36px] px-3 rounded-lg bg-amber-500 text-slate-950 font-semibold disabled:opacity-40 flex items-center gap-1 cursor-pointer"
                   >
-                    <Square className="w-3.5 h-3.5" />
-                    <span>Stop</span>
+                    <span>Volgende stap</span>
+                    <ChevronRight className="w-4 h-4" />
                   </button>
                 </div>
               </div>
-
-              <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-800 text-xs">
-                <button
-                  type="button"
-                  disabled={navStepIdx === 0}
-                  onClick={() => setNavStepIdx((i) => Math.max(0, i - 1))}
-                  className="min-h-[36px] px-3 rounded-lg bg-slate-800 disabled:opacity-40 flex items-center gap-1 cursor-pointer"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                  <span>Vorige</span>
-                </button>
-                <span className="font-mono text-slate-300 tabular-nums">
-                  Pauze over {remainingHoursLabel}
-                </span>
-                <button
-                  type="button"
-                  disabled={navStepIdx >= cachedRoute.steps.length - 1}
-                  onClick={() =>
-                    setNavStepIdx((i) =>
-                      Math.min(cachedRoute.steps.length - 1, i + 1)
-                    )
-                  }
-                  className="min-h-[36px] px-3 rounded-lg bg-amber-500 text-slate-950 font-semibold disabled:opacity-40 flex items-center gap-1 cursor-pointer"
-                >
-                  <span>Volgende stap</span>
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              </div>
-            </div>
-          )}
+            );
+          })()}
 
           {isLoadingRoute && !useOfflineMap && !isNavigating && (
-            <div className="absolute top-3 left-3 z-10 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 flex items-center gap-2 shadow-sm">
+            <div className="absolute top-3 left-3 z-[450] rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-200 dark:border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 flex items-center gap-2 shadow-sm">
               <RefreshCw className="w-3.5 h-3.5 animate-spin text-amber-500" />
-              <span>Vrachtwagen- & ADR-route berekenen...</span>
+              <span>Echte route & ADR-afslagen berekenen...</span>
             </div>
           )}
         </div>
@@ -1330,20 +2191,6 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
                     </span>
                   </div>
                   <div className="flex items-center justify-between py-1 border-b border-slate-100 dark:border-slate-800">
-                    <span>Actuele vertraging</span>
-                    <span
-                      className={`font-mono font-semibold tabular-nums ${
-                        cachedRoute.trafficDelayMinutes > 10
-                          ? 'text-red-600 dark:text-red-400'
-                          : 'text-emerald-600 dark:text-emerald-400'
-                      }`}
-                    >
-                      {cachedRoute.trafficDelayMinutes > 0
-                        ? `+${cachedRoute.trafficDelayMinutes} min file`
-                        : 'Vrije doorstroming'}
-                    </span>
-                  </div>
-                  <div className="flex items-center justify-between py-1 border-b border-slate-100 dark:border-slate-800">
                     <span className="flex items-center gap-1.5">
                       <Timer className="w-3.5 h-3.5 text-amber-500" />
                       <span>Resterend voor 45m pauze</span>
@@ -1377,7 +2224,7 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
                     className="w-full min-h-[48px] rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-50 text-slate-950 font-bold text-sm flex items-center justify-center gap-2 cursor-pointer transition-colors"
                   >
                     <Navigation className="w-4 h-4 shrink-0" />
-                    <span>Start Ingebouwde Navigatie</span>
+                    <span>Start Ingebouwde GPS-Navigatie</span>
                   </button>
                 ) : (
                   <button
@@ -1402,7 +2249,7 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
               </div>
             ) : (
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                Selecteer een traject om afstand, ADR-route, vrachtwagen-reistijd en verkeersdrukte te berekenen.
+                Selecteer een traject om afstand, ADR-route, vrachtwagen-reistijd en routestappen te berekenen.
               </p>
             )}
           </div>
@@ -1411,9 +2258,9 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
           {cachedRoute && cachedRoute.steps.length > 0 && (
             <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 flex-1">
               <h3 className="text-sm font-bold text-slate-900 dark:text-white mb-3">
-                Routestappen ({cachedRoute.steps.length} · ook offline)
+                Routestappen ({cachedRoute.steps.length} · klik om te bekijken)
               </h3>
-              <ol className="space-y-1.5 max-h-56 overflow-y-auto pr-1">
+              <ol className="space-y-1.5 max-h-60 overflow-y-auto pr-1">
                 {cachedRoute.steps.map((step, idx) => {
                   const active = isNavigating && idx === navStepIdx;
                   return (
@@ -1447,6 +2294,123 @@ export const RouteNavigator: React.FC<RouteNavigatorProps> = ({
             </div>
           )}
         </div>
+      </div>
+
+      {/* Corridor Rest-Stop Planner Based on Remaining Drive Time */}
+      <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-4 sm:p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-base font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <ParkingSquare className="w-4 h-4 text-amber-500" />
+              <span>Ruststop-Planner op Resterende Rijtijd</span>
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Advies langs jouw route bij {truckRouteSettings.cruiseSpeedKmh} km/u · Resterend rijblok:{' '}
+              <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                {formatDuration(Math.round(effectiveWindowSeconds / 60))}
+              </span>
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onQuickSwitchTab('cab')}
+            className="text-xs font-semibold text-amber-600 dark:text-amber-400 hover:underline cursor-pointer"
+          >
+            Tachograaf aanpassen
+          </button>
+        </div>
+
+        {corridorRestStops.length === 0 ? (
+          <div className="text-xs text-slate-500 dark:text-slate-400 py-3">
+            Geen vaste corridor-parkings gevonden binnen deze afstand; bekijk het volledige wereldwijde aanbod onder het tabblad Parken.
+          </div>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+            {corridorRestStops.map(
+              ({ stop, distFromStartKm, driveMinutes, marginMinutes }) => {
+                const statusText =
+                  marginMinutes >= 25
+                    ? `Ruim op tijd (+${marginMinutes}m marge)`
+                    : marginMinutes >= 0
+                    ? `Krap voor limiet (+${marginMinutes}m)`
+                    : `${Math.abs(marginMinutes)}m na huidige pauze`;
+
+                const facilities = [
+                  stop.hasShower ? 'Douche' : null,
+                  stop.hasHotFood ? 'Warm eten' : null,
+                  stop.hasSecurityFence ? 'Beveiligd' : null,
+                  stop.hasFuelAdBlue ? 'Diesel/AdBlue' : null,
+                ]
+                  .filter(Boolean)
+                  .join(' · ');
+
+                return (
+                  <div
+                    key={stop.id}
+                    className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 p-3.5 flex flex-col justify-between gap-3"
+                  >
+                    <div className="space-y-1">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="font-bold text-sm text-slate-900 dark:text-white">
+                          {stop.name}
+                        </div>
+                        <span className="text-[11px] font-mono font-semibold text-slate-500 dark:text-slate-400 shrink-0">
+                          {stop.highway} · {stop.country}
+                        </span>
+                      </div>
+
+                      <div className="text-xs font-mono text-slate-700 dark:text-slate-300 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+                        <span>
+                          {distFromStartKm} km · ~{formatDuration(driveMinutes)}
+                        </span>
+                      </div>
+
+                      <div
+                        className={`text-xs font-semibold ${
+                          marginMinutes >= 25
+                            ? 'text-emerald-600 dark:text-emerald-400'
+                            : marginMinutes >= 0
+                            ? 'text-amber-600 dark:text-amber-400'
+                            : 'text-red-600 dark:text-red-400'
+                        }`}
+                      >
+                        {statusText}
+                      </div>
+
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {stop.truckSpaces} LKW-plekken
+                        {facilities ? ` · ${facilities}` : ''}
+                      </div>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        userManuallyStoppedNavRef.current = false;
+                        setGpsTrackingEnabled(true);
+                        if (useLiveGpsOrigin && liveGpsPos) {
+                          setOriginInput(LIVE_GPS_ORIGIN_LABEL);
+                          setActiveOrigin(liveGpsPos);
+                          setOriginPin(liveGpsPos);
+                        }
+                        setDestInput(stop.name);
+                        setActiveDest({ lat: stop.lat, lng: stop.lng });
+                        setDestPin({ lat: stop.lat, lng: stop.lng });
+                        setNavStepIdx(0);
+                        setComputeNonce((n) => n + 1);
+                      }}
+                      className="w-full min-h-[38px] rounded-lg bg-slate-900 dark:bg-amber-500 text-white dark:text-slate-950 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer hover:opacity-90"
+                    >
+                      <Navigation className="w-3.5 h-3.5" />
+                      <span>Navigeer naar deze stop</span>
+                    </button>
+                  </div>
+                );
+              }
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

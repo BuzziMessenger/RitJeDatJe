@@ -60,6 +60,8 @@ const CITY_LABELS: Array<{ name: string; lat: number; lng: number }> = [
   { name: 'Antwerpen', lat: 51.26, lng: 4.35 },
   { name: 'Rotterdam', lat: 51.95, lng: 4.02 },
   { name: 'Venlo', lat: 51.37, lng: 6.17 },
+  { name: 'Groningen', lat: 53.21, lng: 6.56 },
+  { name: 'Leer', lat: 53.23, lng: 7.46 },
   { name: 'Bremen', lat: 53.07, lng: 8.8 },
   { name: 'Hamburg', lat: 53.52, lng: 10.02 },
   { name: 'Lübeck', lat: 53.94, lng: 10.85 },
@@ -87,7 +89,10 @@ export const OfflineCorridorMap: React.FC<OfflineCorridorMapProps> = ({
   const [zoom, setZoom] = useState(1.1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [internalSelected, setInternalSelected] =
-    useState<OfflineCorridorStop | null>(OFFLINE_TRUCK_PARKING_STOPS[5]);
+    useState<OfflineCorridorStop | null>(
+      OFFLINE_TRUCK_PARKING_STOPS.find((s) => s.id === 'stop-zuidbroek-a7') ??
+        OFFLINE_TRUCK_PARKING_STOPS[0]
+    );
 
   const draggingRef = useRef<{
     active: boolean;
