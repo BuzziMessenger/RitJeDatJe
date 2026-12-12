@@ -7,6 +7,7 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
+    base: '/RitJeDatJe/',
     plugins: [
       react(),
       tailwindcss(),
@@ -14,31 +15,31 @@ export default defineConfig(() => {
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],
         manifest: {
-          id: '/',
+          id: '/RitJeDatJe/',
           name: 'NordicCab — Scandinavië Chauffeur',
           short_name: 'NordicCab',
           description: 'Mobiele chauffeurs-assistent voor Scandinavië: route, live verkeer, truckparking, veerboot boeken en offline modus.',
           theme_color: '#0F172A',
           background_color: '#090D16',
           display: 'standalone',
-          start_url: '/',
-          scope: '/',
+          start_url: '/RitJeDatJe/',
+          scope: '/RitJeDatJe/',
           lang: 'nl',
           icons: [
             {
-              src: '/pwa-192x192.png',
+              src: '/RitJeDatJe/pwa-192x192.png',
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-512x512.png',
+              src: '/RitJeDatJe/pwa-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: '/pwa-maskable-512x512.png',
+              src: '/RitJeDatJe/pwa-maskable-512x512.png',
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
@@ -126,9 +127,6 @@ export default defineConfig(() => {
           type: 'module',
         },
       }),
-      // Copies src/assets into dist/ so root-relative URLs like
-      // "/src/assets/images/..." (e.g. generate_image output) still resolve
-      // in production builds. Do not remove.
       {
         name: 'copy-unbundled-src-assets',
         apply: 'build',
@@ -151,10 +149,7 @@ export default defineConfig(() => {
       },
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modify—file watching is disabled to prevent flickering during agent edits.
       hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };
