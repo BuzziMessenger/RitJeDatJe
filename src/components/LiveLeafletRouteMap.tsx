@@ -98,11 +98,9 @@ export const LiveLeafletRouteMap: React.FC<LiveLeafletRouteMapProps> = ({
       map.removeLayer(tileLayerRef.current);
     }
 
-    const tileUrl = isDark
-      ? 'https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png'
-      : 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+const tileUrl = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
 
-    const attribution = isDark
+const attribution = '&copy; OpenStreetMap';
       ? '&copy; OpenStreetMap &copy; CARTO'
       : '&copy; OpenStreetMap';
 
