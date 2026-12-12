@@ -89,7 +89,7 @@ export const LiveLeafletRouteMap: React.FC<LiveLeafletRouteMapProps> = ({
     };
   }, []);
 
-  // Swap light / dark OSM tiles cleanly
+  // Swap light / dark OSM tiles cleanly - altijd OpenStreetMap, geen Carto, geen API key
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -98,11 +98,8 @@ export const LiveLeafletRouteMap: React.FC<LiveLeafletRouteMapProps> = ({
       map.removeLayer(tileLayerRef.current);
     }
 
-const tileUrl = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
-
-const attribution = '&copy; OpenStreetMap';
-      ? '&copy; OpenStreetMap &copy; CARTO'
-      : '&copy; OpenStreetMap';
+    const tileUrl = 'https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png';
+    const attribution = '&copy; OpenStreetMap';
 
     tileLayerRef.current = L.tileLayer(tileUrl, {
       attribution,
@@ -346,7 +343,7 @@ const attribution = '&copy; OpenStreetMap';
         <button
           type="button"
           onClick={handleFitRoute}
-          className="min-h-[38px] px-3 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 text-xs font-semibold shadow-md flex items-center gap-1.5 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800"
+          className="min-h- px-3 rounded-xl bg-white/95 dark:bg-slate-900/95 border border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100 text-xs font-semibold shadow-md flex items-center gap-1.5 cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800"
         >
           <Maximize2 className="w-3.5 h-3.5 text-amber-500" />
           <span>Hele route</span>
@@ -356,7 +353,7 @@ const attribution = '&copy; OpenStreetMap';
           <button
             type="button"
             onClick={handleCenterTruck}
-            className={`min-h-[38px] px-3 rounded-xl border text-xs font-semibold shadow-md flex items-center gap-1.5 cursor-pointer ${
+            className={`min-h- px-3 rounded-xl border text-xs font-semibold shadow-md flex items-center gap-1.5 cursor-pointer ${
               followTruck
                 ? 'bg-sky-500 border-sky-400 text-white'
                 : 'bg-white/95 dark:bg-slate-900/95 border-slate-300 dark:border-slate-700 text-slate-800 dark:text-slate-100'
